@@ -462,6 +462,8 @@ static int on_metadata_property_daemon(void *data, uint32_t subject, const char 
 
     /* emit new default's current state */
     for (int i = 0; i < d->n_sinks; i++) {
+        if (d->sinks[i].id == 0)
+            continue;
         if (strcmp(d->sinks[i].name, new_name) == 0) {
             push_sink_event(d->sinks[i].name, d->sinks[i].level, d->sinks[i].muted, true);
             break;
@@ -619,10 +621,19 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
             return;
 
         if (strcmp(media_class, "Stream/Output/Audio") == 0) {
-            if (d->n_streams >= MAX_STREAMS)
+            int idx = -1;
+            for (int i = 0; i < MAX_STREAMS; i++) {
+                if (d->streams[i].id == 0) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0)
                 return;
 
-            DaemonStream *stream = &d->streams[d->n_streams++];
+            DaemonStream *stream = &d->streams[idx];
+            if (idx >= d->n_streams)
+                d->n_streams = idx + 1;
             memset(stream, 0, sizeof(*stream));
             stream->id = id;
 
@@ -654,10 +665,19 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
 
         if (!node_name || strcmp(media_class, "Audio/Sink") != 0)
             return;
-        if (d->n_sinks >= MAX_SINKS)
+        int idx = -1;
+        for (int i = 0; i < MAX_SINKS; i++) {
+            if (d->sinks[i].id == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0)
             return;
 
-        DaemonSink *sink = &d->sinks[d->n_sinks++];
+        DaemonSink *sink = &d->sinks[idx];
+        if (idx >= d->n_sinks)
+            d->n_sinks = idx + 1;
         memset(sink, 0, sizeof(*sink));
         sink->id = id;
         sink->route_index = -1;
@@ -685,22 +705,16 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
 
     for (int i = 0; i < d->n_sinks; i++) {
         if (d->sinks[i].id == id) {
-            if (d->sinks[i].node)
-                pw_proxy_destroy((struct pw_proxy *)d->sinks[i].node);
-            if (d->sinks[i].device)
-                pw_proxy_destroy((struct pw_proxy *)d->sinks[i].device);
-            d->sinks[i] = d->sinks[--d->n_sinks];
+            d->sinks[i].id = 0;
             break;
         }
     }
 
     for (int i = 0; i < d->n_streams; i++) {
         if (d->streams[i].id == id) {
+            d->streams[i].id = 0;
             push_stream_event(d->streams[i].name, "removed");
             notify_main_thread(d->wakeup_fd);
-            if (d->streams[i].node)
-                pw_proxy_destroy((struct pw_proxy *)d->streams[i].node);
-            d->streams[i] = d->streams[--d->n_streams];
             break;
         }
     }
@@ -1270,6 +1284,8 @@ int daemon_run(void) {
                     /* Send current state to the newly connected client */
                     pw_thread_loop_lock(pw.loop);
                     for (int j = 0; j < pw.n_sinks; j++) {
+                        if (pw.sinks[j].id == 0)
+                            continue;
                         DaemonSink *sk = &pw.sinks[j];
                         bool is_def = strcmp(sk->name, pw.default_name) == 0;
                         cJSON *root = cJSON_CreateObject();
@@ -1291,6 +1307,8 @@ int daemon_run(void) {
                         }
                     }
                     for (int j = 0; j < pw.n_streams; j++) {
+                        if (pw.streams[j].id == 0)
+                            continue;
                         DaemonStream *st = &pw.streams[j];
                         cJSON *root = cJSON_CreateObject();
                         cJSON_AddStringToObject(root, "type", "stream");
