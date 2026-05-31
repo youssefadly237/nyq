@@ -167,6 +167,7 @@ typedef struct {
     uint32_t device_id;
     char name[256];
     struct pw_node *node;
+    struct spa_hook proxy_listener;
     struct spa_hook node_listener;
     struct pw_device *device;
     struct spa_hook device_listener;
@@ -187,6 +188,7 @@ typedef struct {
     char title[256];
     char artist[256];
     struct pw_node *node;
+    struct spa_hook proxy_listener;
     struct spa_hook node_listener;
     float level;
     bool muted;
@@ -508,6 +510,44 @@ static void pw_bind_sink_device(PwDaemon *d, DaemonSink *sink) {
         pw_device_add_listener(sink->device, &sink->device_listener, &device_events_daemon, sink);
 }
 
+/* Proxy lifecycle events (matching pw-mon.c, pw-top.c pattern) */
+
+static void on_sink_proxy_removed(void *data) {
+    DaemonSink *sink = data;
+    pw_proxy_destroy((struct pw_proxy *)sink->node);
+}
+
+static void on_sink_proxy_destroy(void *data) {
+    DaemonSink *sink = data;
+    spa_hook_remove(&sink->proxy_listener);
+    spa_hook_remove(&sink->node_listener);
+    sink->node = NULL;
+}
+
+static const struct pw_proxy_events sink_proxy_events = {
+    PW_VERSION_PROXY_EVENTS,
+    .removed = on_sink_proxy_removed,
+    .destroy = on_sink_proxy_destroy,
+};
+
+static void on_stream_proxy_removed(void *data) {
+    DaemonStream *stream = data;
+    pw_proxy_destroy((struct pw_proxy *)stream->node);
+}
+
+static void on_stream_proxy_destroy(void *data) {
+    DaemonStream *stream = data;
+    spa_hook_remove(&stream->proxy_listener);
+    spa_hook_remove(&stream->node_listener);
+    stream->node = NULL;
+}
+
+static const struct pw_proxy_events stream_proxy_events = {
+    PW_VERSION_PROXY_EVENTS,
+    .removed = on_stream_proxy_removed,
+    .destroy = on_stream_proxy_destroy,
+};
+
 static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, const char *type,
                              uint32_t version, const struct spa_dict *props) {
     PwDaemon *d = data;
@@ -576,9 +616,12 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
 
             stream->node =
                 pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
-            if (stream->node)
+            if (stream->node) {
                 pw_node_add_listener(stream->node, &stream->node_listener,
                                      &stream_node_events_daemon, stream);
+                pw_proxy_add_listener((struct pw_proxy *)stream->node, &stream->proxy_listener,
+                                      &stream_proxy_events, stream);
+            }
 
             pw_subscribe_stream(stream);
             push_stream_event(stream->name, "added");
@@ -603,8 +646,11 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         strncpy(sink->name, node_name, sizeof(sink->name) - 1);
 
         sink->node = pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
-        if (sink->node)
+        if (sink->node) {
             pw_node_add_listener(sink->node, &sink->node_listener, &node_events_daemon, sink);
+            pw_proxy_add_listener((struct pw_proxy *)sink->node, &sink->proxy_listener,
+                                  &sink_proxy_events, sink);
+        }
 
         pw_bind_sink_device(d, sink);
         pw_subscribe_sink(sink);
@@ -616,10 +662,8 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
 
     for (int i = 0; i < d->n_sinks; i++) {
         if (d->sinks[i].id == id) {
-            if (d->sinks[i].node) {
-                spa_hook_remove(&d->sinks[i].node_listener);
+            if (d->sinks[i].node)
                 pw_proxy_destroy((struct pw_proxy *)d->sinks[i].node);
-            }
             if (d->sinks[i].device) {
                 spa_hook_remove(&d->sinks[i].device_listener);
                 pw_proxy_destroy((struct pw_proxy *)d->sinks[i].device);
@@ -633,10 +677,8 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
         if (d->streams[i].id == id) {
             push_stream_event(d->streams[i].name, "removed");
             notify_main_thread(d->wakeup_fd);
-            if (d->streams[i].node) {
-                spa_hook_remove(&d->streams[i].node_listener);
+            if (d->streams[i].node)
                 pw_proxy_destroy((struct pw_proxy *)d->streams[i].node);
-            }
             d->streams[i] = d->streams[--d->n_streams];
             break;
         }
@@ -1279,20 +1321,16 @@ int daemon_run(void) {
     pw_thread_loop_stop(pw.loop);
     pw_thread_loop_lock(pw.loop);
     for (int i = 0; i < pw.n_sinks; i++) {
-        if (pw.sinks[i].node) {
-            spa_hook_remove(&pw.sinks[i].node_listener);
+        if (pw.sinks[i].node)
             pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].node);
-        }
         if (pw.sinks[i].device) {
             spa_hook_remove(&pw.sinks[i].device_listener);
             pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].device);
         }
     }
     for (int i = 0; i < pw.n_streams; i++) {
-        if (pw.streams[i].node) {
-            spa_hook_remove(&pw.streams[i].node_listener);
+        if (pw.streams[i].node)
             pw_proxy_destroy((struct pw_proxy *)pw.streams[i].node);
-        }
     }
     if (pw.metadata) {
         spa_hook_remove(&pw.metadata_listener);
