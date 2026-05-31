@@ -108,10 +108,13 @@ static void eq_push_json(cJSON *root) {
     cJSON_free(str);
 }
 
-static void push_sink_event(const char *name, float level, bool muted, bool is_default) {
+static void push_sink_event(const char *name, const char *nick, float level, bool muted,
+                            bool is_default) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "sink");
     cJSON_AddStringToObject(root, "name", name);
+    if (nick && nick[0])
+        cJSON_AddStringToObject(root, "nick", nick);
     cJSON_AddNumberToObject(root, "level", (double)level);
     cJSON_AddBoolToObject(root, "muted", muted);
     cJSON_AddStringToObject(root, "icon", volume_icon(level, muted));
@@ -167,6 +170,7 @@ typedef struct {
     uint32_t id;
     uint32_t device_id;
     char name[256];
+    char nick[256];
     struct pw_node *node;
     struct spa_hook proxy_listener;
     struct spa_hook node_listener;
@@ -370,12 +374,28 @@ static void on_node_param_daemon(void *data, int seq, uint32_t id, uint32_t inde
         return;
 
     bool is_default = strcmp(sink->name, g_pw->default_name) == 0;
-    push_sink_event(sink->name, sink->level, sink->muted, is_default);
+    push_sink_event(sink->name, sink->nick, sink->level, sink->muted, is_default);
     notify_main_thread(g_pw->wakeup_fd);
+}
+
+static void on_sink_info_daemon(void *data, const struct pw_node_info *info) {
+    DaemonSink *sink = data;
+    if (!info || !info->props)
+        return;
+    const char *n = spa_dict_lookup(info->props, PW_KEY_NODE_NICK);
+    if (n && strcmp(sink->nick, n) != 0) {
+        strncpy(sink->nick, n, sizeof(sink->nick) - 1);
+        if (g_pw) {
+            bool def = strcmp(sink->name, g_pw->default_name) == 0;
+            push_sink_event(sink->name, sink->nick, sink->level, sink->muted, def);
+            notify_main_thread(g_pw->wakeup_fd);
+        }
+    }
 }
 
 static const struct pw_node_events node_events_daemon = {
     PW_VERSION_NODE_EVENTS,
+    .info = on_sink_info_daemon,
     .param = on_node_param_daemon,
 };
 
@@ -465,7 +485,8 @@ static int on_metadata_property_daemon(void *data, uint32_t subject, const char 
         if (d->sinks[i].id == 0)
             continue;
         if (strcmp(d->sinks[i].name, new_name) == 0) {
-            push_sink_event(d->sinks[i].name, d->sinks[i].level, d->sinks[i].muted, true);
+            push_sink_event(d->sinks[i].name, d->sinks[i].nick, d->sinks[i].level,
+                            d->sinks[i].muted, true);
             break;
         }
     }
@@ -687,6 +708,11 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         sink->device_id = dev_str ? (uint32_t)strtoul(dev_str, NULL, 10) : 0;
 
         strncpy(sink->name, node_name, sizeof(sink->name) - 1);
+        {
+            const char *n = spa_dict_lookup(props, PW_KEY_NODE_NICK);
+            if (n)
+                strncpy(sink->nick, n, sizeof(sink->nick) - 1);
+        }
 
         sink->node = pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
         if (sink->node) {
@@ -1291,6 +1317,8 @@ int daemon_run(void) {
                         cJSON *root = cJSON_CreateObject();
                         cJSON_AddStringToObject(root, "type", "sink");
                         cJSON_AddStringToObject(root, "name", sk->name);
+                        if (sk->nick[0])
+                            cJSON_AddStringToObject(root, "nick", sk->nick);
                         cJSON_AddNumberToObject(root, "level", (double)sk->level);
                         cJSON_AddBoolToObject(root, "muted", sk->muted);
                         cJSON_AddStringToObject(root, "icon", volume_icon(sk->level, sk->muted));

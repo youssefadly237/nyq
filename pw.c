@@ -23,8 +23,9 @@
 
 typedef struct {
     uint32_t id;
-    uint32_t device_id; /* parent device object id, 0 = none */
+    uint32_t device_id;
     char name[256];
+    char nick[256];
 } SinkEntry;
 
 /* State */
@@ -272,9 +273,15 @@ static void on_global(void *data, uint32_t id, uint32_t permissions, const char 
 
         if (s->n_sinks < MAX_SINKS) {
             const char *dev_str = spa_dict_lookup(props, "device.id");
-            s->sinks[s->n_sinks].id = id;
-            s->sinks[s->n_sinks].device_id = dev_str ? (uint32_t)strtoul(dev_str, NULL, 10) : 0;
-            snprintf(s->sinks[s->n_sinks].name, sizeof(s->sinks[s->n_sinks].name), "%s", node_name);
+            SinkEntry *e = &s->sinks[s->n_sinks];
+            e->id = id;
+            e->device_id = dev_str ? (uint32_t)strtoul(dev_str, NULL, 10) : 0;
+            snprintf(e->name, sizeof(e->name), "%s", node_name);
+            const char *nick = spa_dict_lookup(props, PW_KEY_NODE_NICK);
+            if (nick)
+                snprintf(e->nick, sizeof(e->nick), "%s", nick);
+            else
+                e->nick[0] = '\0';
             s->n_sinks++;
         }
     }
@@ -456,6 +463,8 @@ static void start_next_sink(PwState *s) {
         for (int i = 0; i < s->n_sinks; i++) {
             cJSON *item = cJSON_CreateObject();
             cJSON_AddStringToObject(item, "name", s->sinks[i].name);
+            if (s->sinks[i].nick[0])
+                cJSON_AddStringToObject(item, "nick", s->sinks[i].nick);
             cJSON_AddNumberToObject(item, "level", (double)s->sink_levels[i]);
             cJSON_AddBoolToObject(item, "muted", s->sink_muted[i]);
             cJSON_AddStringToObject(item, "icon", volume_icon(s->sink_levels[i], s->sink_muted[i]));
