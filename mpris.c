@@ -18,7 +18,7 @@
 
 /* State file */
 
-static const char *state_path(void) {
+const char *mpris_state_path(void) {
     static char path[256];
     if (path[0])
         return path;
@@ -30,7 +30,7 @@ static const char *state_path(void) {
 }
 
 static void state_write(const char *player_name) {
-    FILE *f = fopen(state_path(), "w");
+    FILE *f = fopen(mpris_state_path(), "w");
     if (!f)
         return;
     fprintf(f, "%s\n", player_name);
@@ -39,7 +39,7 @@ static void state_write(const char *player_name) {
 
 static void state_read(char *buf, int len) {
     buf[0] = '\0';
-    FILE *f = fopen(state_path(), "r");
+    FILE *f = fopen(mpris_state_path(), "r");
     if (!f)
         return;
     if (fgets(buf, len, f)) {
@@ -325,6 +325,15 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
 
         state_write(players[next_idx].shortname);
         emit_state(bus, players[next_idx].busname, players[next_idx].shortname);
+        {
+            sd_bus_message *m = NULL;
+            r = sd_bus_message_new_signal(bus, &m, "/org/nyq/player", "org.nyq", "PlayerSwitched");
+            if (r >= 0) {
+                sd_bus_message_append(m, "s", players[next_idx].shortname);
+                sd_bus_send(bus, m, NULL);
+                sd_bus_message_unref(m);
+            }
+        }
         sd_bus_unref(bus);
         return 0;
     }

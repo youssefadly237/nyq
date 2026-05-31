@@ -66,28 +66,53 @@ nyq player-cycle-prev          # switch active player backward
 ## Event format
 
 All events are JSON objects terminated by a newline.
+Events are broadcast to all connected `listen` clients whenever state changes.
 
-**Sink:**
+### Sink events
 
+**Sink added/removed:**
+```json
+{ "type": "sink", "name": "alsa_output.pci-0000_06_00.6.analog-stereo", "nick": "ALC257 Analog", "event": "added", "default": true }
+{ "type": "sink", "name": "alsa_output.pci-0000_06_00.6.analog-stereo", "nick": "ALC257 Analog", "event": "removed" }
+```
+Emitted when a PipeWire audio sink appears or disappears.
+`nick` is optional (omitted when the node has no nick).
+
+**Sink volume/mute update:**
 ```json
 {
   "type": "sink",
-  "name": "alsa_output.pci-...",
+  "name": "alsa_output.pci-0000_06_00.6.analog-stereo",
+  "nick": "ALC257 Analog",
   "level": 0.75,
   "muted": false,
-  "icon": "audio-volume-high",
+  "icon": "\uf028",
   "default": true
 }
 ```
+Emitted when volume or mute changes. `level` is perceptual (cubic root of linear), range `0.0–1.0`.
 
-**Sink switch:**
-
+**Sink default switch:**
 ```json
-{ "type": "sink-switch", "name": "alsa_output.pci-..." }
+{ "type": "sink-switch", "name": "alsa_output.pci-0000_06_00.6.analog-stereo" }
 ```
+Emitted when the default sink changes (via `sink-next`/`sink-prev` or PipeWire metadata).
 
-**Player:**
+**Sink list (sink-status):**
+```json
+{
+  "type": "sink-list",
+  "sinks": [
+    { "name": "snapcast", "level": 1, "muted": false, "icon": "\uf028", "default": false },
+    { "name": "alsa_output...", "nick": "ALC257 Analog", "level": 0.75, "muted": false, "icon": "\uf028", "default": true }
+  ]
+}
+```
+One-shot response to `nyq sink-status`.
 
+### Player events
+
+**Player added/updated:**
 ```json
 {
   "type": "player",
@@ -98,9 +123,47 @@ All events are JSON objects terminated by a newline.
   "volume": 1.0
 }
 ```
+Emitted when a player appears, or when its title/artist/status/volume changes.
 
-`level` is perceptual (cubic root of linear), in the range `0.0–1.0`. `icon` is
-a freedesktop icon name.
+**Player removed:**
+```json
+{
+  "type": "player",
+  "name": "spotify",
+  "title": "",
+  "artist": "",
+  "status": "Stopped",
+  "volume": 0.0
+}
+```
+Emitted when an MPRIS player disconnects.
+
+**Player focus switch:**
+```json
+{ "type": "player-switch", "name": "spotify" }
+```
+Emitted when the focused player changes (via `player-cycle-next`/`player-cycle-prev`,
+or when the focused player disconnects and another exists).
+
+**Player list (player-status):**
+```json
+{
+  "type": "player-list",
+  "players": [
+    { "name": "spotify", "title": "Scatterbrain", "artist": "Emei", "status": "Playing", "volume": 1.0, "focused": true }
+  ]
+}
+```
+One-shot response to `nyq player-status`.
+
+### Stream events
+
+```json
+{ "type": "stream", "name": "spotify", "event": "added" }
+{ "type": "stream", "name": "spotify", "event": "removed" }
+```
+Emitted when a PipeWire audio stream (e.g. a playing application) appears or disappears.
+May also include `"title"` and `"artist"` when the stream is matched to an MPRIS player.
 
 ## Known issues
 

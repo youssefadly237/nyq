@@ -132,9 +132,6 @@ static void on_core_done(void *data, uint32_t id, int seq) {
         finish(s);
         break;
     case PHASE_WAIT_PARAMS_SINK:
-        s->sink_levels[s->current_sink_idx] = s->level;
-        s->sink_muted[s->current_sink_idx] = s->muted;
-        s->current_sink_idx++;
         start_next_sink(s);
         break;
     default:
@@ -234,7 +231,7 @@ static void on_node_param(void *data, int seq, uint32_t id, uint32_t index, uint
         s->sink_levels[s->current_sink_idx] = s->level;
         s->sink_muted[s->current_sink_idx] = s->muted;
         s->current_sink_idx++;
-        start_next_sink(s);
+        s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
         return;
     }
     finish(s);

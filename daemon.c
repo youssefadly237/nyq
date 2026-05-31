@@ -1,6 +1,7 @@
 #include "daemon.h"
 #include "util.h"
 #include "sock.h"
+#include "mpris.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,7 +385,7 @@ static void on_sink_info_daemon(void *data, const struct pw_node_info *info) {
         return;
     const char *n = spa_dict_lookup(info->props, PW_KEY_NODE_NICK);
     if (n && strcmp(sink->nick, n) != 0) {
-        strncpy(sink->nick, n, sizeof(sink->nick) - 1);
+        snprintf(sink->nick, sizeof(sink->nick), "%s", n);
         if (g_pw) {
             bool def = strcmp(sink->name, g_pw->default_name) == 0;
             push_sink_event(sink->name, sink->nick, sink->level, sink->muted, def);
@@ -627,11 +628,11 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         const char *app_id = spa_dict_lookup(props, PW_KEY_APP_ID);
         const char *process_binary = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY);
         if (app_name)
-            strncpy(client->app_name, app_name, sizeof(client->app_name) - 1);
+            snprintf(client->app_name, sizeof(client->app_name), "%s", app_name);
         if (app_id)
-            strncpy(client->app_id, app_id, sizeof(client->app_id) - 1);
+            snprintf(client->app_id, sizeof(client->app_id), "%s", app_id);
         if (process_binary)
-            strncpy(client->process_binary, process_binary, sizeof(client->process_binary) - 1);
+            snprintf(client->process_binary, sizeof(client->process_binary), "%s", process_binary);
         return;
     }
 
@@ -662,7 +663,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
             stream->client_id = client_str ? (uint32_t)strtoul(client_str, NULL, 10) : 0;
 
             const char *s = node_name ? node_name : "player";
-            strncpy(stream->node_name, s, sizeof(stream->node_name) - 1);
+            snprintf(stream->node_name, sizeof(stream->node_name), "%s", s);
 
             const char *pid_str = spa_dict_lookup(props, PW_KEY_APP_PROCESS_ID);
             stream->pid = pid_str ? (pid_t)strtol(pid_str, NULL, 10) : 0;
@@ -707,11 +708,11 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         const char *dev_str = spa_dict_lookup(props, "device.id");
         sink->device_id = dev_str ? (uint32_t)strtoul(dev_str, NULL, 10) : 0;
 
-        strncpy(sink->name, node_name, sizeof(sink->name) - 1);
+        snprintf(sink->name, sizeof(sink->name), "%s", node_name);
         {
             const char *n = spa_dict_lookup(props, PW_KEY_NODE_NICK);
             if (n)
-                strncpy(sink->nick, n, sizeof(sink->nick) - 1);
+                snprintf(sink->nick, sizeof(sink->nick), "%s", n);
         }
 
         sink->node = pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
@@ -723,6 +724,17 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
 
         pw_bind_sink_device(d, sink);
         pw_subscribe_sink(sink);
+
+        bool is_def = strcmp(sink->name, d->default_name) == 0;
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "sink");
+        cJSON_AddStringToObject(root, "name", sink->name);
+        if (sink->nick[0])
+            cJSON_AddStringToObject(root, "nick", sink->nick);
+        cJSON_AddStringToObject(root, "event", "added");
+        cJSON_AddBoolToObject(root, "default", is_def);
+        eq_push_json(root);
+        notify_main_thread(d->wakeup_fd);
     }
 }
 
@@ -731,6 +743,14 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
 
     for (int i = 0; i < d->n_sinks; i++) {
         if (d->sinks[i].id == id) {
+            cJSON *root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "type", "sink");
+            cJSON_AddStringToObject(root, "name", d->sinks[i].name);
+            if (d->sinks[i].nick[0])
+                cJSON_AddStringToObject(root, "nick", d->sinks[i].nick);
+            cJSON_AddStringToObject(root, "event", "removed");
+            eq_push_json(root);
+            notify_main_thread(d->wakeup_fd);
             d->sinks[i].id = 0;
             break;
         }
@@ -779,9 +799,11 @@ typedef struct BusDaemon {
     sd_bus *bus;
     sd_bus_slot *props_slot;
     sd_bus_slot *name_slot;
+    sd_bus_slot *switch_slot;
     PlayerState players[MAX_PLAYERS];
     int n_players;
     int wakeup_fd;
+    char focused_player[64];
 } BusDaemon;
 
 static BusDaemon *g_bus = NULL;
@@ -916,12 +938,54 @@ static void bus_resolve_pid(BusDaemon *b, PlayerState *p) {
         p->pid = pid;
 }
 
+static void bus_emit_player(BusDaemon *b, PlayerState *p);
+
+static void emit_player_switch(BusDaemon *b, const char *name) {
+    s_copy(b->focused_player, sizeof(b->focused_player), name ? name : "");
+    const char *path = mpris_state_path();
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s\n", name ? name : "");
+        fclose(f);
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "player-switch");
+    cJSON_AddStringToObject(root, "name", name ? name : "");
+    eq_push_json(root);
+}
+
+static void emit_player_and_switch(BusDaemon *b, const char *name) {
+    if (!name) {
+        b->focused_player[0] = '\0';
+        FILE *f = fopen(mpris_state_path(), "w");
+        if (f)
+            fclose(f);
+        return;
+    }
+    emit_player_switch(b, name);
+    PlayerState *p = bus_find_by_name(b, name);
+    if (p) {
+        bus_emit_player(b, p);
+    } else {
+        notify_main_thread(b->wakeup_fd);
+    }
+}
+
 static void bus_remove_player(BusDaemon *b, const char *busname) {
     for (int i = 0; i < b->n_players; i++) {
         if (strcmp(b->players[i].busname, busname) == 0) {
+            bool was_focused = strcmp(b->players[i].shortname, b->focused_player) == 0;
             push_player_event(b->players[i].shortname, "", "", "Stopped", 0.0);
-            notify_main_thread(b->wakeup_fd);
             b->players[i] = b->players[--b->n_players];
+            if (b->n_players == 0) {
+                b->focused_player[0] = '\0';
+                FILE *f = fopen(mpris_state_path(), "w");
+                if (f)
+                    fclose(f);
+            } else if (was_focused) {
+                emit_player_and_switch(b, b->players[0].shortname);
+            }
+            notify_main_thread(b->wakeup_fd);
             return;
         }
     }
@@ -1024,16 +1088,39 @@ out2:
  * fetch full metadata now and re-emit.  Called on the main thread only,
  * after draining the event queue, so D-Bus calls are safe here. */
 static void bus_flush_pending_fetches(BusDaemon *b) {
+    PlayerState pending[MAX_PLAYERS];
+    int n_pending = 0;
+
     pthread_mutex_lock(&g_bus_lock);
-    for (int i = 0; i < b->n_players; i++) {
-        PlayerState *p = &b->players[i];
-        if (!p->needs_fetch)
-            continue;
-        p->needs_fetch = false;
-        bus_fetch_player_state(b, p);
-        bus_emit_player(b, p); /* pushes to eq; next wakeup will broadcast it */
+    for (int i = 0; i < b->n_players && n_pending < MAX_PLAYERS; i++) {
+        if (b->players[i].needs_fetch) {
+            b->players[i].needs_fetch = false;
+            pending[n_pending++] = b->players[i];
+        }
     }
     pthread_mutex_unlock(&g_bus_lock);
+
+    for (int i = 0; i < n_pending; i++) {
+        PlayerState *p = &pending[i];
+        bus_fetch_player_state(b, p);
+
+        pthread_mutex_lock(&g_bus_lock);
+        PlayerState *orig = NULL;
+        for (int j = 0; j < b->n_players; j++) {
+            if (strcmp(b->players[j].busname, p->busname) == 0) {
+                orig = &b->players[j];
+                break;
+            }
+        }
+        if (orig) {
+            snprintf(orig->status, sizeof(orig->status), "%s", p->status);
+            orig->volume = p->volume;
+            snprintf(orig->title, sizeof(orig->title), "%s", p->title);
+            snprintf(orig->artist, sizeof(orig->artist), "%s", p->artist);
+            bus_emit_player(b, orig);
+        }
+        pthread_mutex_unlock(&g_bus_lock);
+    }
 }
 
 /* D-Bus signal handlers */
@@ -1051,15 +1138,36 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
     if (strcmp(iface, MPRIS_PLAYER_IF) != 0)
         return 0;
 
+    char busname[256] = {0};
     pthread_mutex_lock(&g_bus_lock);
     PlayerState *p = bus_find_by_unique(b, sender);
-    if (!p) {
-        pthread_mutex_unlock(&g_bus_lock);
-        return 0;
-    }
+    if (p)
+        snprintf(busname, sizeof(busname), "%s", p->busname);
+    pthread_mutex_unlock(&g_bus_lock);
 
-    bus_fetch_player_state(b, p);
-    bus_emit_player(b, p);
+    if (!busname[0])
+        return 0;
+
+    PlayerState tmp = {0};
+    snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
+    snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
+    bus_fetch_player_state(b, &tmp);
+
+    pthread_mutex_lock(&g_bus_lock);
+    PlayerState *orig = NULL;
+    for (int j = 0; j < b->n_players; j++) {
+        if (strcmp(b->players[j].busname, busname) == 0) {
+            orig = &b->players[j];
+            break;
+        }
+    }
+    if (orig) {
+        snprintf(orig->status, sizeof(orig->status), "%s", tmp.status);
+        orig->volume = tmp.volume;
+        snprintf(orig->title, sizeof(orig->title), "%s", tmp.title);
+        snprintf(orig->artist, sizeof(orig->artist), "%s", tmp.artist);
+        bus_emit_player(b, orig);
+    }
     pthread_mutex_unlock(&g_bus_lock);
     return 0;
 }
@@ -1074,18 +1182,62 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
     if (strncmp(name, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
         return 0;
 
-    pthread_mutex_lock(&g_bus_lock);
     if (strlen(new_owner) > 0 && strlen(old_owner) == 0) {
+        char busname[256] = {0};
+        pthread_mutex_lock(&g_bus_lock);
         PlayerState *p = bus_add_player(b, name);
-        if (p) {
-            bus_resolve_unique(b, p);
-            bus_resolve_pid(b, p);
-            bus_fetch_player_state(b, p);
-            bus_emit_player(b, p);
+        if (p)
+            snprintf(busname, sizeof(busname), "%s", p->busname);
+        pthread_mutex_unlock(&g_bus_lock);
+
+        if (!busname[0])
+            return 0;
+
+        PlayerState tmp = {0};
+        snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
+        snprintf(tmp.shortname, sizeof(tmp.shortname), "%s", busname + strlen(MPRIS_PREFIX));
+        snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
+        bus_resolve_unique(b, &tmp);
+        bus_resolve_pid(b, &tmp);
+        bus_fetch_player_state(b, &tmp);
+
+        pthread_mutex_lock(&g_bus_lock);
+        PlayerState *orig = NULL;
+        for (int j = 0; j < b->n_players; j++) {
+            if (strcmp(b->players[j].busname, busname) == 0) {
+                orig = &b->players[j];
+                break;
+            }
         }
+        if (orig) {
+            orig->pid = tmp.pid;
+            snprintf(orig->unique_name, sizeof(orig->unique_name), "%s", tmp.unique_name);
+            snprintf(orig->status, sizeof(orig->status), "%s", tmp.status);
+            orig->volume = tmp.volume;
+            snprintf(orig->title, sizeof(orig->title), "%s", tmp.title);
+            snprintf(orig->artist, sizeof(orig->artist), "%s", tmp.artist);
+            if (!b->focused_player[0])
+                emit_player_and_switch(b, orig->shortname);
+            else
+                bus_emit_player(b, orig);
+        }
+        pthread_mutex_unlock(&g_bus_lock);
     } else if (strlen(old_owner) > 0 && strlen(new_owner) == 0) {
         bus_remove_player(b, name);
     }
+    return 0;
+}
+
+static int on_player_switched(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    BusDaemon *b = userdata;
+    (void)err;
+    const char *name;
+    sd_bus_message_read(m, "s", &name);
+    if (!name || !name[0] || strcmp(name, b->focused_player) == 0)
+        return 0;
+
+    pthread_mutex_lock(&g_bus_lock);
+    emit_player_and_switch(b, name);
     pthread_mutex_unlock(&g_bus_lock);
     return 0;
 }
@@ -1140,6 +1292,12 @@ static void bus_discover_players(BusDaemon *b) {
     }
     sd_bus_message_exit_container(reply);
     sd_bus_message_unref(reply);
+
+    if (b->n_players > 0 && !b->focused_player[0]) {
+        pthread_mutex_lock(&g_bus_lock);
+        emit_player_and_switch(b, b->players[0].shortname);
+        pthread_mutex_unlock(&g_bus_lock);
+    }
 }
 
 /* Signal handling */
@@ -1176,6 +1334,9 @@ int daemon_run(void) {
     int server_fd = -1;
     int epfd = -1;
 
+    BusDaemon bus = {0};
+    bus.wakeup_fd = wakeup[1];
+
     pw.loop = pw_thread_loop_new("nyq-pw", NULL);
     if (!pw.loop) {
         log_err("pw_thread_loop_new failed");
@@ -1202,8 +1363,6 @@ int daemon_run(void) {
     pw_thread_loop_start(pw.loop);
 
     /* D-Bus */
-    BusDaemon bus = {0};
-    bus.wakeup_fd = wakeup[1];
     pthread_mutex_lock(&g_bus_lock);
     g_bus = &bus;
     pthread_mutex_unlock(&g_bus_lock);
@@ -1219,6 +1378,8 @@ int daemon_run(void) {
                         on_properties_changed, &bus);
     sd_bus_match_signal(bus.bus, &bus.name_slot, DBUS_NAME, DBUS_PATH, DBUS_NAME,
                         "NameOwnerChanged", on_name_owner_changed, &bus);
+    sd_bus_match_signal(bus.bus, &bus.switch_slot, NULL, "/org/nyq/player", "org.nyq",
+                        "PlayerSwitched", on_player_switched, &bus);
 
     bus_discover_players(&bus);
 
@@ -1285,11 +1446,6 @@ int daemon_run(void) {
                 char json[EVENT_JSON_SIZE];
                 while (eq_pop(json, sizeof(json)))
                     sock_broadcast(clients, &n_clients, json);
-                /* After draining the queue, do any deferred D-Bus fetches.
-                 * bus_emit_player will write to the wakeup pipe again, so
-                 * the freshly-fetched metadata gets broadcast on the next
-                 * iteration - no busy loop because needs_fetch is cleared
-                 * before the fetch, so the second wakeup finds nothing to do. */
                 bus_flush_pending_fetches(&bus);
 
             } else if (fd == bus_fd) {
@@ -1404,6 +1560,7 @@ int daemon_run(void) {
 
     sd_bus_slot_unref(bus.props_slot);
     sd_bus_slot_unref(bus.name_slot);
+    sd_bus_slot_unref(bus.switch_slot);
     sd_bus_unref(bus.bus);
 
     pw_thread_loop_stop(pw.loop);
@@ -1445,6 +1602,7 @@ err:
     pthread_mutex_unlock(&g_bus_lock);
     sd_bus_slot_unref(bus.props_slot);
     sd_bus_slot_unref(bus.name_slot);
+    sd_bus_slot_unref(bus.switch_slot);
     sd_bus_unref(bus.bus);
 
     if (pw.loop) {

@@ -14,3 +14,6 @@ int mpris_oneshot_vol_up(const char *name);
 int mpris_oneshot_vol_down(const char *name);
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
+
+/* Path to the focused-player state file ($XDG_RUNTIME_DIR/nyq.state) */
+const char *mpris_state_path(void);
