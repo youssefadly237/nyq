@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/signalfd.h>
 
 #include <pipewire/pipewire.h>
 #include <pipewire/device.h>
@@ -1105,11 +1106,6 @@ static void bus_discover_players(BusDaemon *b) {
 
 static volatile int g_running = 1;
 
-static void on_signal(int sig) {
-    (void)sig;
-    g_running = 0;
-}
-
 /* Main daemon loop */
 
 int daemon_run(void) {
@@ -1121,34 +1117,47 @@ int daemon_run(void) {
 
     pw_init(NULL, NULL);
 
+    /* Block signals so they arrive via signalfd (PW pattern). The PW thread
+     * inherits this mask. SIGPIPE must be ignored to avoid process kill on
+     * sock_broadcast write to a disconnected client. */
+    sigset_t sigmask;
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, SIGINT);
+    sigaddset(&sigmask, SIGTERM);
+    sigaddset(&sigmask, SIGQUIT);
+    sigprocmask(SIG_BLOCK, &sigmask, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
     PwDaemon pw = {0};
     g_pw = &pw;
     pw.wakeup_fd = wakeup[1];
 
+    int sigfd = -1;
+    int server_fd = -1;
+    int epfd = -1;
+
     pw.loop = pw_thread_loop_new("nyq-pw", NULL);
     if (!pw.loop) {
         log_err("pw_thread_loop_new failed");
-        return -1;
+        goto err;
     }
 
     pw.ctx = pw_context_new(pw_thread_loop_get_loop(pw.loop), NULL, 0);
     if (!pw.ctx) {
         log_err("pw_context_new failed");
-        return -1;
+        goto err;
     }
 
     pw_thread_loop_lock(pw.loop);
-
     pw.core = pw_context_connect(pw.ctx, NULL, 0);
     if (!pw.core) {
         pw_thread_loop_unlock(pw.loop);
         log_err("pw_context_connect failed");
-        return -1;
+        goto err;
     }
 
     pw.registry = pw_core_get_registry(pw.core, PW_VERSION_REGISTRY, 0);
     pw_registry_add_listener(pw.registry, &pw.registry_listener, &registry_events_daemon, &pw);
-
     pw_thread_loop_unlock(pw.loop);
     pw_thread_loop_start(pw.loop);
 
@@ -1162,10 +1171,7 @@ int daemon_run(void) {
     int r = sd_bus_open_user(&bus.bus);
     if (r < 0) {
         log_err("sd_bus_open_user failed: %s", strerror(-r));
-        pthread_mutex_lock(&g_bus_lock);
-        g_bus = NULL;
-        pthread_mutex_unlock(&g_bus_lock);
-        return -1;
+        goto err;
     }
 
     sd_bus_match_signal(bus.bus, &bus.props_slot, NULL, MPRIS_PATH,
@@ -1177,18 +1183,18 @@ int daemon_run(void) {
     bus_discover_players(&bus);
 
     /* Socket */
-    int server_fd = sock_server_init();
+    server_fd = sock_server_init();
     if (server_fd < 0)
-        return -1;
+        goto err;
 
     int clients[MAX_CLIENTS];
     int n_clients = 0;
 
     /* epoll */
-    int epfd = epoll_create1(0);
+    epfd = epoll_create1(0);
     if (epfd < 0) {
         perror("nyq: epoll_create1");
-        return -1;
+        goto err;
     }
 
     struct epoll_event ev = {0};
@@ -1205,9 +1211,18 @@ int daemon_run(void) {
     ev.data.fd = server_fd;
     epoll_ctl(epfd, EPOLL_CTL_ADD, server_fd, &ev);
 
-    signal(SIGTERM, on_signal);
-    signal(SIGINT, on_signal);
-    signal(SIGQUIT, on_signal);
+    /* Signal delivery via signalfd (PW pattern: pw_loop_add_signal uses
+     * signalfd + sigprocmask internally). Signals were blocked early above
+     * so the signalfd is the only delivery path. */
+    sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (sigfd < 0) {
+        log_err("signalfd: %s", strerror(errno));
+        goto err;
+    }
+
+    ev.events = EPOLLIN;
+    ev.data.fd = sigfd;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, sigfd, &ev);
 
     log_info("daemon started");
 
@@ -1240,6 +1255,12 @@ int daemon_run(void) {
             } else if (fd == bus_fd) {
                 while (sd_bus_process(bus.bus, NULL) > 0) {
                 }
+
+            } else if (fd == sigfd) {
+                struct signalfd_siginfo info;
+                ssize_t nr = read(sigfd, &info, sizeof(info));
+                (void)nr;
+                g_running = 0;
 
             } else if (fd == server_fd) {
                 int cfd = sock_server_accept(server_fd);
@@ -1325,6 +1346,7 @@ int daemon_run(void) {
 
     for (int i = 0; i < n_clients; i++)
         close(clients[i]);
+    close(sigfd);
     close(server_fd);
     close(epfd);
     close(wakeup[0]);
@@ -1363,4 +1385,52 @@ int daemon_run(void) {
     pw_deinit();
 
     return 0;
+
+err:
+    /* Clean up on init failure — all close/cleanup are safe with -1/NULL */
+    close(sigfd);
+    close(epfd);
+    close(server_fd);
+    close(wakeup[0]);
+    close(wakeup[1]);
+
+    pthread_mutex_lock(&g_bus_lock);
+    g_bus = NULL;
+    pthread_mutex_unlock(&g_bus_lock);
+    sd_bus_slot_unref(bus.props_slot);
+    sd_bus_slot_unref(bus.name_slot);
+    sd_bus_unref(bus.bus);
+
+    if (pw.loop) {
+        pw_thread_loop_stop(pw.loop);
+        pw_thread_loop_lock(pw.loop);
+        if (pw.core) {
+            for (int i = 0; i < pw.n_sinks; i++) {
+                if (pw.sinks[i].node)
+                    pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].node);
+                if (pw.sinks[i].device)
+                    pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].device);
+            }
+            for (int i = 0; i < pw.n_streams; i++) {
+                if (pw.streams[i].node)
+                    pw_proxy_destroy((struct pw_proxy *)pw.streams[i].node);
+            }
+            if (pw.metadata) {
+                spa_hook_remove(&pw.metadata_listener);
+                pw_proxy_destroy((struct pw_proxy *)pw.metadata);
+            }
+            if (pw.registry) {
+                spa_hook_remove(&pw.registry_listener);
+                pw_proxy_destroy((struct pw_proxy *)pw.registry);
+            }
+            pw_core_disconnect(pw.core);
+        }
+        pw_thread_loop_unlock(pw.loop);
+        if (pw.ctx)
+            pw_context_destroy(pw.ctx);
+        pw_thread_loop_destroy(pw.loop);
+    }
+    pw_deinit();
+
+    return -1;
 }
