@@ -31,13 +31,13 @@
     } while (0)
 
 /* Volume math
- * PipeWire wire format: linear (0.0–1.0)
+ * PipeWire wire format: linear (0.0-1.0)
  * Display/user-facing: perceptual (cubic root)
  */
 float linear_to_perceptual(float linear);     /* cbrtf */
 float perceptual_to_linear(float perceptual); /* v^3  */
 
-/* Snap level (0.0–1.0 perceptual) to nearest 5% step, apply delta (+5 or -5) */
+/* Snap level (0.0-1.0 perceptual) to nearest 5% step, apply delta (+5 or -5) */
 float volume_step(float level, int delta);
 
 /* Icon name for current volume state */

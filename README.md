@@ -1,5 +1,7 @@
 # nyq
 
+<!-- markdownlint-disable MD013 -->
+
 named after Nyquist Theorem
 
 A small daemon that monitors PipeWire audio sinks and MPRIS media players and
@@ -22,7 +24,8 @@ make
 
 ## Usage
 
-Start the daemon (keep it running in the background or as a systemd user service):
+Start the daemon (keep it running in the background or as a systemd user
+service):
 
 ```bash
 nyq daemon
@@ -50,7 +53,8 @@ nyq sink-prev      # cycle to previous sink
 
 ### Player commands
 
-`NAME` is an optional partial match against the player name (e.g. `spotify`, `brave`).
+`NAME` is an optional partial match against the player name (e.g. `spotify`,
+`brave`).
 
 ```bash
 nyq player-status      [NAME]
@@ -65,20 +69,23 @@ nyq player-cycle-prev          # switch active player backward
 
 ## Event format
 
-All events are JSON objects terminated by a newline.
-Events are broadcast to all connected `listen` clients whenever state changes.
+All events are JSON objects terminated by a newline. Events are broadcast to all
+connected `listen` clients whenever state changes.
 
 ### Sink events
 
 **Sink added/removed:**
+
 ```json
 { "type": "sink", "name": "alsa_output.pci-0000_06_00.6.analog-stereo", "nick": "ALC257 Analog", "event": "added", "default": true }
 { "type": "sink", "name": "alsa_output.pci-0000_06_00.6.analog-stereo", "nick": "ALC257 Analog", "event": "removed" }
 ```
-Emitted when a PipeWire audio sink appears or disappears.
-`nick` is optional (omitted when the node has no nick).
+
+Emitted when a PipeWire audio sink appears or disappears. `nick` is optional
+(omitted when the node has no nick).
 
 **Sink volume/mute update:**
+
 ```json
 {
   "type": "sink",
@@ -90,29 +97,50 @@ Emitted when a PipeWire audio sink appears or disappears.
   "default": true
 }
 ```
-Emitted when volume or mute changes. `level` is perceptual (cubic root of linear), range `0.0–1.0`.
+
+Emitted when volume or mute changes. `level` is perceptual (cubic root of
+linear), range `0.0-1.0`.
 
 **Sink default switch:**
+
 ```json
 { "type": "sink-switch", "name": "alsa_output.pci-0000_06_00.6.analog-stereo" }
 ```
-Emitted when the default sink changes (via `sink-next`/`sink-prev` or PipeWire metadata).
+
+Emitted when the default sink changes (via `sink-next`/`sink-prev` or PipeWire
+metadata).
 
 **Sink list (sink-status):**
+
 ```json
 {
   "type": "sink-list",
   "sinks": [
-    { "name": "snapcast", "level": 1, "muted": false, "icon": "\uf028", "default": false },
-    { "name": "alsa_output...", "nick": "ALC257 Analog", "level": 0.75, "muted": false, "icon": "\uf028", "default": true }
+    {
+      "name": "snapcast",
+      "level": 1,
+      "muted": false,
+      "icon": "\uf028",
+      "default": false
+    },
+    {
+      "name": "alsa_output...",
+      "nick": "ALC257 Analog",
+      "level": 0.75,
+      "muted": false,
+      "icon": "\uf028",
+      "default": true
+    }
   ]
 }
 ```
+
 One-shot response to `nyq sink-status`.
 
 ### Player events
 
 **Player added/updated:**
+
 ```json
 {
   "type": "player",
@@ -123,9 +151,11 @@ One-shot response to `nyq sink-status`.
   "volume": 1.0
 }
 ```
+
 Emitted when a player appears, or when its title/artist/status/volume changes.
 
 **Player removed:**
+
 ```json
 {
   "type": "player",
@@ -136,24 +166,37 @@ Emitted when a player appears, or when its title/artist/status/volume changes.
   "volume": 0.0
 }
 ```
+
 Emitted when an MPRIS player disconnects.
 
 **Player focus switch:**
+
 ```json
 { "type": "player-switch", "name": "spotify" }
 ```
-Emitted when the focused player changes (via `player-cycle-next`/`player-cycle-prev`,
-or when the focused player disconnects and another exists).
+
+Emitted when the focused player changes (via
+`player-cycle-next`/`player-cycle-prev`, or when the focused player disconnects
+and another exists).
 
 **Player list (player-status):**
+
 ```json
 {
   "type": "player-list",
   "players": [
-    { "name": "spotify", "title": "Scatterbrain", "artist": "Emei", "status": "Playing", "volume": 1.0, "focused": true }
+    {
+      "name": "spotify",
+      "title": "Scatterbrain",
+      "artist": "Emei",
+      "status": "Playing",
+      "volume": 1.0,
+      "focused": true
+    }
   ]
 }
 ```
+
 One-shot response to `nyq player-status`.
 
 ### Stream events
@@ -162,13 +205,15 @@ One-shot response to `nyq player-status`.
 { "type": "stream", "name": "spotify", "event": "added" }
 { "type": "stream", "name": "spotify", "event": "removed" }
 ```
-Emitted when a PipeWire audio stream (e.g. a playing application) appears or disappears.
-May also include `"title"` and `"artist"` when the stream is matched to an MPRIS player.
+
+Emitted when a PipeWire audio stream (e.g. a playing application) appears or
+disappears. May also include `"title"` and `"artist"` when the stream is matched
+to an MPRIS player.
 
 ## Known issues
 
-- Spotify exposes `Volume` via MPRIS but reports a low value instead of true mute.
-  Muted audio shows `"level":0.0` rather than `"muted":true`.
+- Spotify exposes `Volume` via MPRIS but reports a low value instead of true
+  mute. Muted audio shows `"level":0.0` rather than `"muted":true`.
 - Brave/Chromium browsers expose one MPRIS interface for the whole browser.
   Multiple tabs map to the same player name, so per-tab title/artist is
   impossible.

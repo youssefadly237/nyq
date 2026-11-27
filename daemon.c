@@ -1590,7 +1590,7 @@ int daemon_run(void) {
     return 0;
 
 err:
-    /* Clean up on init failure — all close/cleanup are safe with -1/NULL */
+    /* Clean up on init failure - all close/cleanup are safe with -1/NULL */
     close(sigfd);
     close(epfd);
     close(server_fd);
