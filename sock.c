@@ -233,7 +233,7 @@ int sock_client_connect(void) {
 
 void sock_client_listen(int fd, const char *type_filter, const char *player_filter) {
     char buf[2048];
-    char line[2048];
+    char line[SOCK_LINE_MAX];
     int line_len = 0;
 
     while (1) {

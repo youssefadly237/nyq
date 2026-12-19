@@ -6,6 +6,9 @@
 /* Maximum number of simultaneous listener clients */
 #define SOCK_MAX_CLIENTS 16
 
+/* Longest line a listener will print */
+#define SOCK_LINE_MAX 8192
+
 /* Bytes buffered per client; a client further behind than this is dropped */
 #define SOCK_CLIENT_BUF 8192
 

@@ -35,7 +35,7 @@
 #define MAX_PLAYERS 16
 #define MAX_CLIENTS SOCK_MAX_CLIENTS
 #define EVENT_QUEUE_SIZE 64
-#define EVENT_JSON_SIZE 768
+#define EVENT_JSON_SIZE 8192
 
 #define WAKEUP_BYTE 'e'
 
@@ -106,6 +106,12 @@ static void eq_push_json(cJSON *root) {
         buf[len] = '\n';
         buf[len + 1] = '\0';
         eq_push(buf);
+    } else {
+        static bool warned = false;
+        if (!warned) {
+            log_warn("event too large, dropping events");
+            warned = true;
+        }
     }
     cJSON_free(str);
 }
