@@ -1011,6 +1011,10 @@ static void bus_fetch_player_state(BusDaemon *b, PlayerState *p) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r;
 
+    /* clear fields the fetch may not fill, so old values do not survive */
+    p->title[0] = '\0';
+    p->artist[0] = '\0';
+
     /* GetAll for status + volume */
     r = sd_bus_call_method(b->bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "GetAll", &err, &reply,
                            "s", MPRIS_PLAYER_IF);
