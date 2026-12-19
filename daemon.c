@@ -855,6 +855,7 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
     char artist[256] = {0};
     char status[32] = "Playing";
     bool matched = false;
+    double event_volume = volume;
 
     pid_t pid = stream->pid;
     const char *name = stream->name;
@@ -887,7 +888,9 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
                 s_copy(artist, sizeof(artist), p->artist);
             }
             s_copy(status, sizeof(status), p->status[0] ? p->status : "Stopped");
-            p->volume = volume;
+            /* The stream level is a different quantity from the player's
+             * MPRIS Volume, so it must not overwrite it. */
+            event_volume = p->volume;
             p->has_stream_muted = true;
             p->stream_muted = muted;
             if (!p->title[0])
@@ -897,8 +900,8 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
     }
     pthread_mutex_unlock(&g_bus_lock);
 
-    push_player_event_full(out_name, title, artist, matched ? status : "Playing", volume, true,
-                           muted);
+    push_player_event_full(out_name, title, artist, matched ? status : "Playing", event_volume,
+                           true, muted);
 }
 
 static PlayerState *bus_add_player(BusDaemon *b, const char *busname) {
