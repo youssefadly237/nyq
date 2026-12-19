@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 
 #include <pipewire/pipewire.h>
 #include <pipewire/device.h>
@@ -1310,6 +1311,44 @@ static void bus_discover_players(BusDaemon *b) {
 
 static volatile int g_running = 1;
 
+static int client_find(SockClient *clients, int n_clients, int fd) {
+    for (int i = 0; i < n_clients; i++)
+        if (clients[i].fd == fd)
+            return i;
+    return -1;
+}
+
+static void client_remove(SockClient *clients, int *n_clients, int idx, int epfd) {
+    epoll_ctl(epfd, EPOLL_CTL_DEL, clients[idx].fd, NULL);
+    sock_client_close(&clients[idx]);
+    clients[idx] = clients[--(*n_clients)];
+}
+
+static void clients_epoll_update(int epfd, SockClient *clients, int n_clients) {
+    for (int i = 0; i < n_clients; i++) {
+        struct epoll_event ev = {0};
+        ev.events = EPOLLIN;
+        if (sock_client_has_pending(&clients[i]))
+            ev.events |= EPOLLOUT;
+        ev.data.fd = clients[i].fd;
+        epoll_ctl(epfd, EPOLL_CTL_MOD, clients[i].fd, &ev);
+    }
+}
+
+/* Serialize root, queue it as one line and free it. Returns false when the
+ * client is gone. */
+static bool queue_client_json(SockClient *client, cJSON *root) {
+    char *str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!str)
+        return true;
+
+    char line[EVENT_JSON_SIZE];
+    snprintf(line, sizeof(line), "%s\n", str);
+    cJSON_free(str);
+    return sock_client_queue(client, line) >= 0;
+}
+
 /* Main daemon loop */
 
 int daemon_run(void) {
@@ -1394,7 +1433,7 @@ int daemon_run(void) {
     if (server_fd < 0)
         goto err;
 
-    int clients[MAX_CLIENTS];
+    SockClient clients[MAX_CLIENTS];
     int n_clients = 0;
 
     /* epoll */
@@ -1452,6 +1491,7 @@ int daemon_run(void) {
                 char json[EVENT_JSON_SIZE];
                 while (eq_pop(json, sizeof(json)))
                     sock_broadcast(clients, &n_clients, json);
+                clients_epoll_update(epfd, clients, n_clients);
                 bus_flush_pending_fetches(&bus);
 
             } else if (fd == bus_fd) {
@@ -1466,85 +1506,107 @@ int daemon_run(void) {
 
             } else if (fd == server_fd) {
                 int cfd = sock_server_accept(server_fd);
-                if (cfd >= 0 && n_clients < MAX_CLIENTS) {
-                    clients[n_clients++] = cfd;
+                if (cfd < 0)
+                    continue;
+                if (n_clients >= MAX_CLIENTS) {
+                    close(cfd);
+                    continue;
+                }
 
-                    /* Send current state to the newly connected client */
-                    pw_thread_loop_lock(pw.loop);
-                    for (int j = 0; j < pw.n_sinks; j++) {
-                        if (pw.sinks[j].id == 0)
-                            continue;
-                        DaemonSink *sk = &pw.sinks[j];
-                        bool is_def = strcmp(sk->name, pw.default_name) == 0;
-                        cJSON *root = cJSON_CreateObject();
-                        cJSON_AddStringToObject(root, "type", "sink");
-                        cJSON_AddStringToObject(root, "name", sk->name);
-                        if (sk->nick[0])
-                            cJSON_AddStringToObject(root, "nick", sk->nick);
-                        cJSON_AddNumberToObject(root, "level", (double)sk->level);
-                        cJSON_AddBoolToObject(root, "muted", sk->muted);
-                        cJSON_AddStringToObject(root, "icon", volume_icon(sk->level, sk->muted));
-                        cJSON_AddBoolToObject(root, "default", is_def);
-                        char *str = cJSON_PrintUnformatted(root);
-                        cJSON_Delete(root);
-                        if (str) {
-                            char line[EVENT_JSON_SIZE];
-                            snprintf(line, sizeof(line), "%s\n", str);
-                            cJSON_free(str);
-                            int tmp_c[] = {cfd};
-                            int tmp_n = 1;
-                            sock_broadcast(tmp_c, &tmp_n, line);
-                        }
-                    }
-                    for (int j = 0; j < pw.n_streams; j++) {
-                        if (pw.streams[j].id == 0)
-                            continue;
-                        DaemonStream *st = &pw.streams[j];
-                        cJSON *root = cJSON_CreateObject();
-                        cJSON_AddStringToObject(root, "type", "stream");
-                        cJSON_AddStringToObject(root, "name", st->name);
-                        cJSON_AddStringToObject(root, "event", "added");
-                        if (st->title[0])
-                            cJSON_AddStringToObject(root, "title", st->title);
-                        if (st->artist[0])
-                            cJSON_AddStringToObject(root, "artist", st->artist);
-                        char *str = cJSON_PrintUnformatted(root);
-                        cJSON_Delete(root);
-                        if (str) {
-                            char line[EVENT_JSON_SIZE];
-                            snprintf(line, sizeof(line), "%s\n", str);
-                            cJSON_free(str);
-                            int tmp_c[] = {cfd};
-                            int tmp_n = 1;
-                            sock_broadcast(tmp_c, &tmp_n, line);
-                        }
-                    }
-                    pw_thread_loop_unlock(pw.loop);
+                int ci = n_clients++;
+                sock_client_init(&clients[ci], cfd);
 
-                    pthread_mutex_lock(&g_bus_lock);
-                    for (int j = 0; j < bus.n_players; j++) {
-                        PlayerState *p = &bus.players[j];
-                        cJSON *root = cJSON_CreateObject();
-                        cJSON_AddStringToObject(root, "type", "player");
-                        cJSON_AddStringToObject(root, "name", p->shortname);
-                        cJSON_AddStringToObject(root, "title", p->title);
-                        cJSON_AddStringToObject(root, "artist", p->artist);
-                        cJSON_AddStringToObject(root, "status", p->status);
-                        cJSON_AddNumberToObject(root, "volume", p->volume);
-                        if (p->has_stream_muted)
-                            cJSON_AddBoolToObject(root, "muted", p->stream_muted);
-                        char *str = cJSON_PrintUnformatted(root);
-                        cJSON_Delete(root);
-                        if (str) {
-                            char line[EVENT_JSON_SIZE];
-                            snprintf(line, sizeof(line), "%s\n", str);
-                            cJSON_free(str);
-                            int tmp_c[] = {cfd};
-                            int tmp_n = 1;
-                            sock_broadcast(tmp_c, &tmp_n, line);
-                        }
+                struct epoll_event cev = {0};
+                cev.events = EPOLLIN;
+                cev.data.fd = cfd;
+                epoll_ctl(epfd, EPOLL_CTL_ADD, cfd, &cev);
+
+                /* Send current state to the newly connected client */
+                bool alive = true;
+                pw_thread_loop_lock(pw.loop);
+                for (int j = 0; j < pw.n_sinks && alive; j++) {
+                    if (pw.sinks[j].id == 0)
+                        continue;
+                    DaemonSink *sk = &pw.sinks[j];
+                    bool is_def = strcmp(sk->name, pw.default_name) == 0;
+                    cJSON *root = cJSON_CreateObject();
+                    cJSON_AddStringToObject(root, "type", "sink");
+                    cJSON_AddStringToObject(root, "name", sk->name);
+                    if (sk->nick[0])
+                        cJSON_AddStringToObject(root, "nick", sk->nick);
+                    cJSON_AddNumberToObject(root, "level", (double)sk->level);
+                    cJSON_AddBoolToObject(root, "muted", sk->muted);
+                    cJSON_AddStringToObject(root, "icon", volume_icon(sk->level, sk->muted));
+                    cJSON_AddBoolToObject(root, "default", is_def);
+                    alive = queue_client_json(&clients[ci], root);
+                }
+                for (int j = 0; j < pw.n_streams && alive; j++) {
+                    if (pw.streams[j].id == 0)
+                        continue;
+                    DaemonStream *st = &pw.streams[j];
+                    cJSON *root = cJSON_CreateObject();
+                    cJSON_AddStringToObject(root, "type", "stream");
+                    cJSON_AddStringToObject(root, "name", st->name);
+                    cJSON_AddStringToObject(root, "event", "added");
+                    if (st->title[0])
+                        cJSON_AddStringToObject(root, "title", st->title);
+                    if (st->artist[0])
+                        cJSON_AddStringToObject(root, "artist", st->artist);
+                    alive = queue_client_json(&clients[ci], root);
+                }
+                pw_thread_loop_unlock(pw.loop);
+
+                pthread_mutex_lock(&g_bus_lock);
+                for (int j = 0; j < bus.n_players && alive; j++) {
+                    PlayerState *p = &bus.players[j];
+                    cJSON *root = cJSON_CreateObject();
+                    cJSON_AddStringToObject(root, "type", "player");
+                    cJSON_AddStringToObject(root, "name", p->shortname);
+                    cJSON_AddStringToObject(root, "title", p->title);
+                    cJSON_AddStringToObject(root, "artist", p->artist);
+                    cJSON_AddStringToObject(root, "status", p->status);
+                    cJSON_AddNumberToObject(root, "volume", p->volume);
+                    if (p->has_stream_muted)
+                        cJSON_AddBoolToObject(root, "muted", p->stream_muted);
+                    alive = queue_client_json(&clients[ci], root);
+                }
+                pthread_mutex_unlock(&g_bus_lock);
+
+                if (!alive)
+                    client_remove(clients, &n_clients, ci, epfd);
+                clients_epoll_update(epfd, clients, n_clients);
+
+            } else {
+                int ci = client_find(clients, n_clients, fd);
+                if (ci < 0)
+                    continue;
+
+                if (events[i].events & (EPOLLHUP | EPOLLERR)) {
+                    client_remove(clients, &n_clients, ci, epfd);
+                    continue;
+                }
+
+                if (events[i].events & EPOLLIN) {
+                    char drain[256];
+                    ssize_t nr = recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
+                    if (nr == 0 ||
+                        (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        client_remove(clients, &n_clients, ci, epfd);
+                        continue;
                     }
-                    pthread_mutex_unlock(&g_bus_lock);
+                }
+
+                if (events[i].events & EPOLLOUT) {
+                    if (sock_client_flush(&clients[ci]) < 0) {
+                        client_remove(clients, &n_clients, ci, epfd);
+                        continue;
+                    }
+                    if (!sock_client_has_pending(&clients[ci])) {
+                        struct epoll_event cev = {0};
+                        cev.events = EPOLLIN;
+                        cev.data.fd = fd;
+                        epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &cev);
+                    }
                 }
             }
         }
@@ -1553,7 +1615,7 @@ int daemon_run(void) {
     log_info("daemon stopping");
 
     for (int i = 0; i < n_clients; i++)
-        close(clients[i]);
+        sock_client_close(&clients[i]);
     close(sigfd);
     close(server_fd);
     close(epfd);

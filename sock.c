@@ -130,7 +130,7 @@ int sock_server_init(void) {
 }
 
 int sock_server_accept(int server_fd) {
-    int client = accept(server_fd, NULL, NULL);
+    int client = accept4(server_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (client < 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK)
             perror("nyq: accept");
@@ -139,20 +139,63 @@ int sock_server_accept(int server_fd) {
     return client;
 }
 
-void sock_broadcast(int *clients, int *n_clients, const char *json) {
-    int len = strlen(json);
+void sock_client_init(SockClient *client, int fd) {
+    client->fd = fd;
+    client->len = 0;
+}
+
+int sock_client_flush(SockClient *client) {
+    size_t off = 0;
+
+    while (off < client->len) {
+        ssize_t w = write(client->fd, client->buf + off, client->len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+
+    if (off > 0) {
+        memmove(client->buf, client->buf + off, client->len - off);
+        client->len -= off;
+    }
+    return 0;
+}
+
+int sock_client_queue(SockClient *client, const char *json) {
+    size_t n = strlen(json);
+
+    if (client->len + n > sizeof(client->buf))
+        return -1;
+
+    memcpy(client->buf + client->len, json, n);
+    client->len += n;
+    return sock_client_flush(client);
+}
+
+bool sock_client_has_pending(const SockClient *client) {
+    return client->len > 0;
+}
+
+void sock_client_close(SockClient *client) {
+    if (client->fd >= 0) {
+        close(client->fd);
+        client->fd = -1;
+    }
+    client->len = 0;
+}
+
+void sock_broadcast(SockClient *clients, int *n_clients, const char *json) {
     int i = 0;
 
     while (i < *n_clients) {
-        int fd = clients[i];
-        ssize_t w = write(fd, json, len);
-
-        if (w < 0) {
-            /* client disconnected - remove from list */
-            close(fd);
-            clients[i] = clients[*n_clients - 1];
-            (*n_clients)--;
-            /* do not increment i - recheck this slot */
+        if (sock_client_queue(&clients[i], json) < 0) {
+            sock_client_close(&clients[i]);
+            clients[i] = clients[--(*n_clients)];
         } else {
             i++;
         }

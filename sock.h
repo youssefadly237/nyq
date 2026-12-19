@@ -1,25 +1,51 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 
 /* Maximum number of simultaneous listener clients */
 #define SOCK_MAX_CLIENTS 16
 
+/* Bytes buffered per client; a client further behind than this is dropped */
+#define SOCK_CLIENT_BUF 8192
+
 /* ------------------------------------------------------------------ */
 /* Server side (used by daemon)                                         */
 /* ------------------------------------------------------------------ */
+
+/* A connected listener with its pending output. */
+typedef struct {
+    int fd;
+    size_t len;
+    char buf[SOCK_CLIENT_BUF];
+} SockClient;
 
 /* Create and bind the Unix socket. Returns fd on success, -1 on error.
  * Removes any stale socket file first. */
 int sock_server_init(void);
 
-/* Accept a pending connection. Returns client fd or -1 if none ready.
- * Non-blocking - call only when poll/epoll says the server fd is readable. */
+/* Accept a pending connection. Returns a non-blocking client fd or -1 if
+ * none ready. Call only when poll/epoll says the server fd is readable. */
 int sock_server_accept(int server_fd);
 
-/* Broadcast a newline-terminated JSON string to all connected clients.
- * Removes any client whose write fails (broken pipe). */
-void sock_broadcast(int *clients, int *n_clients, const char *json);
+void sock_client_init(SockClient *client, int fd);
+
+/* Queue a newline-terminated JSON string and write as much as possible.
+ * Returns 0 on success (data may still be pending), -1 if the client is
+ * dead or too far behind and should be dropped. */
+int sock_client_queue(SockClient *client, const char *json);
+
+/* Write pending data. Returns 0 on success (maybe still pending), -1 if
+ * the connection is dead. */
+int sock_client_flush(SockClient *client);
+
+bool sock_client_has_pending(const SockClient *client);
+
+void sock_client_close(SockClient *client);
+
+/* Queue to all clients, dropping any whose connection fails or whose
+ * buffer overflows. */
+void sock_broadcast(SockClient *clients, int *n_clients, const char *json);
 
 /* ------------------------------------------------------------------ */
 /* Client side (used by nyq listen)                                     */
