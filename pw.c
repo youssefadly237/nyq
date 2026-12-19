@@ -529,20 +529,29 @@ static void finish(PwState *s) {
         float new_level = volume_step(s->level, delta);
         float new_linear = perceptual_to_linear(new_level);
 
-        float vols[8];
-        for (uint32_t i = 0; i < s->n_channels; i++)
+        /* Channel count comes from the server. */
+        uint32_t n_ch = s->n_channels;
+        float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
+        if (!vols) {
+            fprintf(stderr, "nyq: out of memory\n");
+            s->error = -1;
+            pw_main_loop_quit(s->loop);
+            return;
+        }
+        for (uint32_t i = 0; i < n_ch; i++)
             vols[i] = new_linear;
 
         if (via_route) {
-            set_via_route(s, vols, s->n_channels, false, true, false);
+            set_via_route(s, vols, n_ch, false, true, false);
         } else {
             uint8_t buf[1024];
             struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
             struct spa_pod *param = spa_pod_builder_add_object(
                 &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
-                SPA_POD_Array(sizeof(float), SPA_TYPE_Float, s->n_channels, vols));
+                SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
             pw_node_set_param(s->node, SPA_PARAM_Props, 0, param);
         }
+        free(vols);
         s->level = new_level;
 
     } else if (s->cmd == PW_CMD_MUTE) {
