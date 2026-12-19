@@ -613,8 +613,9 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         if (name && strcmp(name, "default") == 0 && !d->metadata) {
             d->metadata = pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Metadata,
                                            PW_VERSION_METADATA, 0);
-            pw_metadata_add_listener(d->metadata, &d->metadata_listener, &metadata_events_daemon,
-                                     d);
+            if (d->metadata)
+                pw_metadata_add_listener(d->metadata, &d->metadata_listener,
+                                         &metadata_events_daemon, d);
         }
         return;
     }

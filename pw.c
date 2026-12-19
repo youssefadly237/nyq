@@ -267,7 +267,8 @@ static void on_global(void *data, uint32_t id, uint32_t permissions, const char 
         if (name && strcmp(name, "default") == 0 && !s->metadata) {
             s->metadata = pw_registry_bind(s->registry, id, PW_TYPE_INTERFACE_Metadata,
                                            PW_VERSION_METADATA, 0);
-            pw_metadata_add_listener(s->metadata, &s->metadata_listener, &metadata_events, s);
+            if (s->metadata)
+                pw_metadata_add_listener(s->metadata, &s->metadata_listener, &metadata_events, s);
         }
         return;
     }
@@ -353,6 +354,12 @@ static void start_bind(PwState *s) {
 
     s->node =
         pw_registry_bind(s->registry, s->target_id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+    if (!s->node) {
+        fprintf(stderr, "nyq: failed to bind sink node\n");
+        s->error = -1;
+        pw_main_loop_quit(s->loop);
+        return;
+    }
     pw_node_add_listener(s->node, &s->node_listener, &node_events, s);
 
     /* bind parent device if available */
@@ -499,6 +506,12 @@ static void start_next_sink(PwState *s) {
 
     uint32_t id = s->sinks[s->current_sink_idx].id;
     s->node = pw_registry_bind(s->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+    if (!s->node) {
+        fprintf(stderr, "nyq: failed to bind sink node\n");
+        s->error = -1;
+        pw_main_loop_quit(s->loop);
+        return;
+    }
     pw_node_add_listener(s->node, &s->node_listener, &node_events, s);
 
     s->level = 0;
