@@ -75,6 +75,7 @@ typedef struct {
     float sink_levels[MAX_SINKS];
     bool sink_muted[MAX_SINKS];
     int current_sink_idx;
+    bool got_sink_param;
 
     /* props read from node */
     float level;
@@ -132,6 +133,13 @@ static void on_core_done(void *data, uint32_t id, int seq) {
         finish(s);
         break;
     case PHASE_WAIT_PARAMS_SINK:
+        /* on_node_param() already advanced the index if a Props param
+         * arrived; otherwise record zeros so we still make progress. */
+        if (!s->got_sink_param) {
+            s->sink_levels[s->current_sink_idx] = 0;
+            s->sink_muted[s->current_sink_idx] = false;
+            s->current_sink_idx++;
+        }
         start_next_sink(s);
         break;
     default:
@@ -228,10 +236,14 @@ static void on_node_param(void *data, int seq, uint32_t id, uint32_t index, uint
     s->n_channels = n_vals;
 
     if (s->phase == PHASE_WAIT_PARAMS_SINK) {
-        s->sink_levels[s->current_sink_idx] = s->level;
-        s->sink_muted[s->current_sink_idx] = s->muted;
-        s->current_sink_idx++;
-        s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+        /* At most once per sink; the done event is the fallback. */
+        if (!s->got_sink_param) {
+            s->sink_levels[s->current_sink_idx] = s->level;
+            s->sink_muted[s->current_sink_idx] = s->muted;
+            s->current_sink_idx++;
+            s->got_sink_param = true;
+            s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+        }
         return;
     }
     finish(s);
@@ -504,6 +516,7 @@ static void start_next_sink(PwState *s) {
     }
 
     s->phase = PHASE_WAIT_PARAMS_SINK;
+    s->got_sink_param = false;
     uint32_t ids[] = {SPA_PARAM_Props};
     pw_node_subscribe_params(s->node, ids, 1);
     pw_node_enum_params(s->node, 0, SPA_PARAM_Props, 0, 1, NULL);
