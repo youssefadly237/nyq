@@ -1303,6 +1303,22 @@ static void bus_discover_players(BusDaemon *b) {
     sd_bus_message_exit_container(reply);
     sd_bus_message_unref(reply);
 
+    /* restore the focused player written by the CLI */
+    FILE *f = fopen(mpris_state_path(), "r");
+    if (f) {
+        char line[64] = {0};
+        if (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\n")] = '\0';
+            for (int i = 0; i < b->n_players; i++) {
+                if (strcmp(b->players[i].shortname, line) == 0) {
+                    snprintf(b->focused_player, sizeof(b->focused_player), "%s", line);
+                    break;
+                }
+            }
+        }
+        fclose(f);
+    }
+
     if (b->n_players > 0 && !b->focused_player[0]) {
         pthread_mutex_lock(&g_bus_lock);
         emit_player_and_switch(b, b->players[0].shortname);
