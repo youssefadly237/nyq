@@ -972,6 +972,7 @@ static void emit_player_and_switch(BusDaemon *b, const char *name) {
 }
 
 static void bus_remove_player(BusDaemon *b, const char *busname) {
+    pthread_mutex_lock(&g_bus_lock);
     for (int i = 0; i < b->n_players; i++) {
         if (strcmp(b->players[i].busname, busname) == 0) {
             bool was_focused = strcmp(b->players[i].shortname, b->focused_player) == 0;
@@ -986,9 +987,11 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
                 emit_player_and_switch(b, b->players[0].shortname);
             }
             notify_main_thread(b->wakeup_fd);
+            pthread_mutex_unlock(&g_bus_lock);
             return;
         }
     }
+    pthread_mutex_unlock(&g_bus_lock);
 }
 
 static void bus_emit_player(BusDaemon *b, PlayerState *p) {
@@ -1233,10 +1236,13 @@ static int on_player_switched(sd_bus_message *m, void *userdata, sd_bus_error *e
     (void)err;
     const char *name;
     sd_bus_message_read(m, "s", &name);
-    if (!name || !name[0] || strcmp(name, b->focused_player) == 0)
-        return 0;
 
     pthread_mutex_lock(&g_bus_lock);
+    if (!name || !name[0] || strcmp(name, b->focused_player) == 0) {
+        pthread_mutex_unlock(&g_bus_lock);
+        return 0;
+    }
+
     emit_player_and_switch(b, name);
     pthread_mutex_unlock(&g_bus_lock);
     return 0;
