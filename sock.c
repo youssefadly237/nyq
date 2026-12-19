@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -10,6 +11,9 @@
 #include <sys/un.h>
 
 #include <cJSON.h>
+
+/* Only the instance that wrote the lock may remove it. */
+static bool lock_owned = false;
 
 /* Socket path */
 
@@ -44,10 +48,16 @@ static const char *lock_path(void) {
     return path;
 }
 
-void sock_cleanup(void) {
+static void lock_release(void) {
     const char *path = lock_path();
-    if (path)
+    if (path && lock_owned) {
         unlink(path);
+        lock_owned = false;
+    }
+}
+
+void sock_cleanup(void) {
+    lock_release();
 }
 
 /* Server */
@@ -80,10 +90,13 @@ int sock_server_init(void) {
     }
     fprintf(lock, "%d\n", getpid());
     fclose(lock);
+    lock_owned = true;
 
     const char *path = sock_path();
-    if (!path)
+    if (!path) {
+        lock_release();
         return -1;
+    }
 
     /* remove stale socket */
     unlink(path);
@@ -91,6 +104,7 @@ int sock_server_init(void) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         perror("nyq: socket");
+        lock_release();
         return -1;
     }
 
@@ -101,12 +115,14 @@ int sock_server_init(void) {
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("nyq: bind");
         close(fd);
+        lock_release();
         return -1;
     }
 
     if (listen(fd, 8) < 0) {
         perror("nyq: listen");
         close(fd);
+        lock_release();
         return -1;
     }
 
