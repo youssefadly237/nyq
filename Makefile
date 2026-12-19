@@ -1,14 +1,13 @@
-CC      = gcc
-CFLAGS  = -Wall -Wextra -std=c11 -O2 -g \
-          -D_GNU_SOURCE \
-          $(shell pkg-config --cflags libpipewire-0.3 libcjson)
-LDFLAGS = -lm \
-          $(shell pkg-config --libs libpipewire-0.3 libcjson) \
-          -lsystemd -lpthread
+CC       = gcc
+CFLAGS   ?= -O2 -g
+CFLAGS   += -Wall -Wextra -std=c11
+CPPFLAGS += -D_GNU_SOURCE $(shell pkg-config --cflags libpipewire-0.3 libcjson)
+LDLIBS   += -lm $(shell pkg-config --libs libpipewire-0.3 libcjson) -lsystemd -lpthread
 
 SRC = main.c util.c pw.c mpris.c sock.c daemon.c
 HDR = util.h pw.h mpris.h sock.h daemon.h
 OBJ = $(SRC:.c=.o)
+DEP = $(OBJ:.o=.d)
 BIN = nyq
 FMT = clang-format
 
@@ -17,13 +16,15 @@ FMT = clang-format
 all: $(BIN)
 
 $(BIN): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 %.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(DEP)
 
 clean:
-	rm -f $(OBJ) $(BIN)
+	rm -f $(OBJ) $(DEP) $(BIN)
 
 lint:
 	$(FMT) --dry-run --Werror $(SRC) $(HDR)
