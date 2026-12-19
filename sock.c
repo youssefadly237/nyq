@@ -6,14 +6,15 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
-#include <signal.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
 #include <cJSON.h>
 
-/* Only the instance that wrote the lock may remove it. */
-static bool lock_owned = false;
+/* Held for the daemon's lifetime; the kernel drops the flock on exit. */
+static int lock_fd = -1;
 
 /* Socket path */
 
@@ -24,35 +25,39 @@ static const char *runtime_dir(void) {
     return runtime;
 }
 
-static const char *sock_path(void) {
-    static char path[108];
-    if (path[0])
-        return path;
-
+static int make_path(char *buf, size_t size, const char *name) {
     const char *runtime = runtime_dir();
     if (!runtime)
-        return NULL;
-    snprintf(path, sizeof(path), "%s/nyq.sock", runtime);
-    return path;
+        return -1;
+
+    int n = snprintf(buf, size, "%s/%s", runtime, name);
+    if (n < 0 || (size_t)n >= size) {
+        fprintf(stderr, "nyq: path too long for %s\n", name);
+        return -1;
+    }
+    return 0;
+}
+
+static const char *sock_path(void) {
+    static char path[108];
+    static int state = 0; /* 0 = not built, 1 = ok, -1 = failed */
+    if (state == 0)
+        state = make_path(path, sizeof(path), "nyq.sock") == 0 ? 1 : -1;
+    return state > 0 ? path : NULL;
 }
 
 static const char *lock_path(void) {
-    static char path[108];
-    if (path[0])
-        return path;
-
-    const char *runtime = runtime_dir();
-    if (!runtime)
-        return NULL;
-    snprintf(path, sizeof(path), "%s/nyq.lock", runtime);
-    return path;
+    static char path[4096];
+    static int state = 0;
+    if (state == 0)
+        state = make_path(path, sizeof(path), "nyq.lock") == 0 ? 1 : -1;
+    return state > 0 ? path : NULL;
 }
 
 static void lock_release(void) {
-    const char *path = lock_path();
-    if (path && lock_owned) {
-        unlink(path);
-        lock_owned = false;
+    if (lock_fd >= 0) {
+        close(lock_fd);
+        lock_fd = -1;
     }
 }
 
@@ -67,30 +72,32 @@ int sock_server_init(void) {
     if (!lockfile)
         return -1;
 
-    /* Check for existing lock */
-    FILE *lock = fopen(lockfile, "r");
-    if (lock) {
-        pid_t old_pid = 0;
-        if (fscanf(lock, "%d", &old_pid) == 1 && old_pid > 0) {
-            /* Check if process is actually running */
-            if (kill(old_pid, 0) == 0) {
-                fclose(lock);
-                fprintf(stderr, "nyq: daemon already running (pid %d)\n", old_pid);
-                return -1;
-            }
-        }
-        fclose(lock);
-    }
-
-    /* Write our PID to lock file */
-    lock = fopen(lockfile, "w");
-    if (!lock) {
+    lock_fd = open(lockfile, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0) {
         perror("nyq: lock file");
         return -1;
     }
-    fprintf(lock, "%d\n", getpid());
-    fclose(lock);
-    lock_owned = true;
+
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EWOULDBLOCK) {
+            char buf[32] = {0};
+            long pid = pread(lock_fd, buf, sizeof(buf) - 1, 0) > 0 ? strtol(buf, NULL, 10) : 0;
+            if (pid > 0)
+                fprintf(stderr, "nyq: daemon already running (pid %ld)\n", pid);
+            else
+                fprintf(stderr, "nyq: daemon already running\n");
+        } else {
+            perror("nyq: flock");
+        }
+        lock_release();
+        return -1;
+    }
+
+    /* pid is informational; the flock is what guards the socket */
+    char pidbuf[32];
+    int pidlen = snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
+    if (ftruncate(lock_fd, 0) == 0 && write(lock_fd, pidbuf, (size_t)pidlen) < 0)
+        perror("nyq: lock file write");
 
     const char *path = sock_path();
     if (!path) {
@@ -98,19 +105,30 @@ int sock_server_init(void) {
         return -1;
     }
 
-    /* remove stale socket */
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+
+    /* Refuse if a daemon still answers on the socket (e.g. one started
+     * before the lock was flock-based), then drop a stale socket file. */
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (probe >= 0) {
+        if (connect(probe, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            close(probe);
+            fprintf(stderr, "nyq: daemon already running\n");
+            lock_release();
+            return -1;
+        }
+        close(probe);
+    }
     unlink(path);
 
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         perror("nyq: socket");
         lock_release();
         return -1;
     }
-
-    struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, path, sizeof(addr.sun_path));
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("nyq: bind");
@@ -217,7 +235,7 @@ int sock_client_connect(void) {
 
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, path, sizeof(addr.sun_path));
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         fprintf(stderr,
