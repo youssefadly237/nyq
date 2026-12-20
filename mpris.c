@@ -350,7 +350,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
         char cur[64] = {0};
         mpris_state_read(cur, sizeof(cur));
 
-        int cur_idx = 0;
+        int cur_idx = -1;
         for (int i = 0; i < n; i++) {
             if (strcmp(players[i].shortname, cur) == 0) {
                 cur_idx = i;
@@ -359,7 +359,11 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
         }
 
         int dir = (cmd == MPRIS_CMD_CYCLE_NEXT) ? +1 : -1;
-        int next_idx = (cur_idx + dir + n) % n;
+        int next_idx;
+        if (cur_idx < 0)
+            next_idx = dir > 0 ? 0 : n - 1;
+        else
+            next_idx = (cur_idx + dir + n) % n;
 
         mpris_state_write(players[next_idx].shortname);
         emit_state(bus, players[next_idx].busname, players[next_idx].shortname);
