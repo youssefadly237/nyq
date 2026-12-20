@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -355,6 +356,9 @@ typedef enum {
     MPRIS_CMD_VOL_UP,
     MPRIS_CMD_VOL_DOWN,
     MPRIS_CMD_VOLUME,
+    MPRIS_CMD_LOOP,
+    MPRIS_CMD_SHUFFLE,
+    MPRIS_CMD_OPEN,
     MPRIS_CMD_CYCLE_NEXT,
     MPRIS_CMD_CYCLE_PREV,
 } MprisCmd;
@@ -369,6 +373,57 @@ static void player_call(sd_bus *bus, const char *busname, const char *method) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, method, &err, NULL, NULL);
     sd_bus_error_free(&err);
+}
+
+static sd_bus_message *get_prop_message(sd_bus *bus, const char *busname, const char *prop) {
+    sd_bus_message *reply = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply, "ss",
+                               MPRIS_PLAYER_IF, prop);
+    sd_bus_error_free(&err);
+    return r < 0 ? NULL : reply;
+}
+
+static int get_string_prop(sd_bus *bus, const char *busname, const char *prop, char *buf,
+                           size_t len) {
+    sd_bus_message *reply = get_prop_message(bus, busname, prop);
+    if (!reply)
+        return -1;
+
+    const char *s = NULL;
+    sd_bus_message_read(reply, "v", "s", &s);
+    if (s)
+        s_copy(buf, len, s);
+    sd_bus_message_unref(reply);
+    return s ? 0 : -1;
+}
+
+static int get_bool_prop(sd_bus *bus, const char *busname, const char *prop, bool *out) {
+    sd_bus_message *reply = get_prop_message(bus, busname, prop);
+    if (!reply)
+        return -1;
+
+    int v = 0;
+    sd_bus_message_read(reply, "v", "b", &v);
+    sd_bus_message_unref(reply);
+    *out = v != 0;
+    return 0;
+}
+
+static int get_double_prop(sd_bus *bus, const char *busname, const char *prop, double *out) {
+    sd_bus_message *reply = get_prop_message(bus, busname, prop);
+    if (!reply)
+        return -1;
+
+    sd_bus_message_read(reply, "v", "d", out);
+    sd_bus_message_unref(reply);
+    return 0;
+}
+
+/* Players apply property writes asynchronously; give them a moment. */
+static void settle_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000};
+    nanosleep(&ts, NULL);
 }
 
 static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
@@ -494,6 +549,60 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
         return 0;
     }
 
+    if (cmd == MPRIS_CMD_LOOP || cmd == MPRIS_CMD_SHUFFLE) {
+        bool is_loop = cmd == MPRIS_CMD_LOOP;
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", is_loop ? "loop" : "shuffle");
+        cJSON_AddStringToObject(root, "name", pname);
+
+        if (is_loop) {
+            static const char *const modes[] = {"None", "Track", "Playlist"};
+            char value[32] = {0};
+            get_string_prop(bus, busname, "LoopStatus", value, sizeof(value));
+            const char *set = NULL;
+            for (size_t j = 0; arg && j < 3; j++)
+                if (strcasecmp(arg, modes[j]) == 0)
+                    set = modes[j];
+            if (set) {
+                sd_bus_error serr = SD_BUS_ERROR_NULL;
+                int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF,
+                                             "LoopStatus", &serr, "s", set);
+                if (sr < 0)
+                    fprintf(stderr, "nyq: cannot set LoopStatus: %s\n",
+                            serr.message ? serr.message : strerror(-sr));
+                sd_bus_error_free(&serr);
+                for (int j = 0; sr >= 0 && j < 20 && strcmp(value, set) != 0; j++) {
+                    settle_ms(50);
+                    get_string_prop(bus, busname, "LoopStatus", value, sizeof(value));
+                }
+            }
+            cJSON_AddStringToObject(root, "loop", value);
+        } else {
+            bool value = false;
+            get_bool_prop(bus, busname, "Shuffle", &value);
+            if (arg && (strcasecmp(arg, "on") == 0 || strcasecmp(arg, "off") == 0)) {
+                bool on = strcasecmp(arg, "on") == 0;
+                sd_bus_error serr = SD_BUS_ERROR_NULL;
+                int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Shuffle",
+                                             &serr, "b", on);
+                if (sr < 0)
+                    fprintf(stderr, "nyq: cannot set Shuffle: %s\n",
+                            serr.message ? serr.message : strerror(-sr));
+                sd_bus_error_free(&serr);
+                for (int j = 0; sr >= 0 && j < 20 && value != on; j++) {
+                    settle_ms(50);
+                    get_bool_prop(bus, busname, "Shuffle", &value);
+                }
+            }
+            cJSON_AddBoolToObject(root, "shuffle", value);
+        }
+
+        emit_json(STDOUT_FILENO, root);
+        cJSON_Delete(root);
+        sd_bus_unref(bus);
+        return 0;
+    }
+
     switch (cmd) {
     case MPRIS_CMD_PLAY_PAUSE:
         player_call(bus, busname, "PlayPause");
@@ -512,6 +621,13 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
         break;
     case MPRIS_CMD_TRACK_PREV:
         player_call(bus, busname, "Previous");
+        break;
+    case MPRIS_CMD_OPEN:
+        if (arg) {
+            sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "OpenUri", &err, NULL,
+                               "s", arg);
+            sd_bus_error_free(&err);
+        }
         break;
     case MPRIS_CMD_SEEK:
         if (arg) {
@@ -537,25 +653,27 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
                                 : (cmd == MPRIS_CMD_VOL_UP     ? "+0.05"
                                    : cmd == MPRIS_CMD_VOL_DOWN ? "-0.05"
                                                                : NULL);
-        sd_bus_message *vreply = NULL;
-        r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &vreply, "ss",
-                               MPRIS_PLAYER_IF, "Volume");
-        sd_bus_error_free(&err);
-        if (r >= 0 && level) {
-            double vol = 0.0;
-            sd_bus_message_read(vreply, "v", "d", &vol);
+        double vol = 0.0;
+        if (get_double_prop(bus, busname, "Volume", &vol) == 0 && level) {
             bool relative = level[0] == '+' || level[0] == '-';
             double target = relative ? vol + strtod(level, NULL) : strtod(level, NULL);
             if (target > 1.0)
                 target = 1.0;
             if (target < 0.0)
                 target = 0.0;
-            sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Volume", &err, "d",
-                                target);
-            sd_bus_error_free(&err);
+            sd_bus_error serr = SD_BUS_ERROR_NULL;
+            int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Volume", &serr,
+                                         "d", target);
+            if (sr < 0)
+                fprintf(stderr, "nyq: cannot set Volume: %s\n",
+                        serr.message ? serr.message : strerror(-sr));
+            sd_bus_error_free(&serr);
+            for (int j = 0;
+                 sr >= 0 && j < 20 && (vol > target ? vol - target : target - vol) > 0.001; j++) {
+                settle_ms(50);
+                get_double_prop(bus, busname, "Volume", &vol);
+            }
         }
-        if (vreply)
-            sd_bus_message_unref(vreply);
         break;
     }
     case MPRIS_CMD_STATUS:
@@ -622,6 +740,26 @@ int mpris_oneshot_volume(const char *level, const char *name) {
         }
     }
     return mpris_oneshot_run(name, MPRIS_CMD_VOLUME, level);
+}
+int mpris_oneshot_loop(const char *mode, const char *name) {
+    if (mode && strcasecmp(mode, "None") != 0 && strcasecmp(mode, "Track") != 0 &&
+        strcasecmp(mode, "Playlist") != 0) {
+        if (!name)
+            name = mode;
+        mode = NULL;
+    }
+    return mpris_oneshot_run(name, MPRIS_CMD_LOOP, mode);
+}
+int mpris_oneshot_shuffle(const char *mode, const char *name) {
+    if (mode && strcasecmp(mode, "on") != 0 && strcasecmp(mode, "off") != 0) {
+        if (!name)
+            name = mode;
+        mode = NULL;
+    }
+    return mpris_oneshot_run(name, MPRIS_CMD_SHUFFLE, mode);
+}
+int mpris_oneshot_open(const char *uri, const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_OPEN, uri);
 }
 int mpris_oneshot_cycle_next(void) {
     return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_NEXT, NULL);

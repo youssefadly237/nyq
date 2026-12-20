@@ -66,6 +66,9 @@ nyq player-position    [NAME]             # print position in seconds
 nyq player-seek        OFFSET [NAME]      # relative seek, seconds (+/-)
 nyq player-seek-abs    POSITION [NAME]    # absolute seek, seconds
 nyq player-volume      [LEVEL|+DELTA|-DELTA] [NAME]
+nyq player-loop        [None|Track|Playlist] [NAME]
+nyq player-shuffle     [on|off] [NAME]
+nyq player-open        URI [NAME]
 nyq player-vol-up      [NAME]
 nyq player-vol-down    [NAME]
 nyq player-track-next  [NAME]

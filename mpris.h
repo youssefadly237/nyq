@@ -25,6 +25,9 @@ int mpris_oneshot_position(const char *name);
 int mpris_oneshot_seek(const char *offset, const char *name);
 int mpris_oneshot_seek_abs(const char *position, const char *name);
 int mpris_oneshot_volume(const char *level, const char *name);
+int mpris_oneshot_loop(const char *mode, const char *name);
+int mpris_oneshot_shuffle(const char *mode, const char *name);
+int mpris_oneshot_open(const char *uri, const char *name);
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
 

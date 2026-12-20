@@ -34,6 +34,9 @@ static void usage(void) {
                     "  player-seek        OFFSET [NAME]\n"
                     "  player-seek-abs    POSITION [NAME]\n"
                     "  player-volume      [LEVEL|+/-DELTA] [NAME]\n"
+                    "  player-loop        [None|Track|Playlist] [NAME]\n"
+                    "  player-shuffle     [on|off] [NAME]\n"
+                    "  player-open        URI [NAME]\n"
                     "  player-vol-up      [NAME]\n"
                     "  player-vol-down    [NAME]\n"
                     "  player-track-next  [NAME]\n"
@@ -113,6 +116,12 @@ int main(int argc, char *argv[]) {
         return mpris_oneshot_vol_down(name);
     if (strcmp(cmd, "player-volume") == 0)
         return mpris_oneshot_volume(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    if (strcmp(cmd, "player-loop") == 0)
+        return mpris_oneshot_loop(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    if (strcmp(cmd, "player-shuffle") == 0)
+        return mpris_oneshot_shuffle(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    if (strcmp(cmd, "player-open") == 0)
+        return mpris_oneshot_open(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
     if (strcmp(cmd, "player-position") == 0)
         return mpris_oneshot_position(name);
     if (strcmp(cmd, "player-seek") == 0)
