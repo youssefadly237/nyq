@@ -70,7 +70,7 @@ void mpris_short_name(const char *busname, char *buf, size_t len) {
 }
 
 /* 3 = exact, 2 = dot-component prefix, 1 = substring, 0 = no match */
-static int match_rank(const char *player, const char *name) {
+int mpris_match_rank(const char *player, const char *name) {
     if (!name || !name[0])
         return 3;
     if (strcasecmp(player, name) == 0)
@@ -89,7 +89,7 @@ static int match_rank(const char *player, const char *name) {
 
 /* Resolve player name -> full bus name */
 
-static int resolve_player(sd_bus *bus, const char *name, char *buf, int len) {
+int mpris_resolve_player(sd_bus *bus, const char *name, char *buf, size_t len) {
     sd_bus_message *reply = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r;
@@ -113,7 +113,7 @@ static int resolve_player(sd_bus *bus, const char *name, char *buf, int len) {
         if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
             continue;
         const char *player = bname + strlen(MPRIS_PREFIX);
-        int rank = match_rank(player, name);
+        int rank = mpris_match_rank(player, name);
         if (rank > best) {
             best = rank;
             s_copy(buf, len, bname);
@@ -128,12 +128,7 @@ static int resolve_player(sd_bus *bus, const char *name, char *buf, int len) {
 
 /* List active players (Playing or Paused) */
 
-typedef struct {
-    char busname[128];
-    char shortname[64];
-} PlayerEntry;
-
-static int list_active_players(sd_bus *bus, const char *filter, PlayerEntry *out, int max) {
+int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out, int max) {
     sd_bus_message *reply = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r, count = 0;
@@ -154,7 +149,7 @@ static int list_active_players(sd_bus *bus, const char *filter, PlayerEntry *out
     while (sd_bus_message_read_basic(reply, 's', &bname) > 0 && count < max) {
         if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
             continue;
-        if (filter && match_rank(bname + strlen(MPRIS_PREFIX), filter) == 0)
+        if (filter && mpris_match_rank(bname + strlen(MPRIS_PREFIX), filter) == 0)
             continue;
 
         /* check status */
@@ -167,17 +162,23 @@ static int list_active_players(sd_bus *bus, const char *filter, PlayerEntry *out
             continue;
 
         const char *status = NULL;
+        char status_copy[32] = {0};
         sd_bus_message_read(sreply, "v", "s", &status);
+        if (status)
+            snprintf(status_copy, sizeof(status_copy), "%s", status);
 
-        int active = status && (strcmp(status, "Playing") == 0 || strcmp(status, "Paused") == 0);
+        int active = status_copy[0] &&
+                     (strcmp(status_copy, "Playing") == 0 || strcmp(status_copy, "Paused") == 0);
         sd_bus_message_unref(sreply);
 
         if (!active)
             continue;
 
-        snprintf(out[count].busname, sizeof(out[count].busname), "%s", bname);
-        mpris_short_name(bname, out[count].shortname, sizeof(out[count].shortname));
-        count++;
+        MprisPlayer *e = &out[count++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->busname, sizeof(e->busname), "%s", bname);
+        mpris_short_name(bname, e->shortname, sizeof(e->shortname));
+        snprintf(e->status, sizeof(e->status), "%s", status_copy);
     }
     sd_bus_message_exit_container(reply);
     sd_bus_message_unref(reply);
@@ -186,84 +187,21 @@ static int list_active_players(sd_bus *bus, const char *filter, PlayerEntry *out
 
 /* Read player state */
 
-typedef struct {
-    char title[256];
-    char artist[256];
-    char status[32];
-    double volume;
-} PlayerState;
-
-static void read_metadata(sd_bus *bus, const char *busname, PlayerState *out) {
+int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
     sd_bus_message *reply = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r;
 
-    r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply, "ss",
-                           MPRIS_PLAYER_IF, "Metadata");
+    /* clear fields the fetch may not fill, so old values do not survive */
+    p->title[0] = '\0';
+    p->artist[0] = '\0';
+    snprintf(p->status, sizeof(p->status), "%s", "Stopped");
+
+    r = sd_bus_call_method(bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "GetAll", &err, &reply, "s",
+                           MPRIS_PLAYER_IF);
     sd_bus_error_free(&err);
     if (r < 0)
-        return;
-
-    r = sd_bus_message_enter_container(reply, 'v', "a{sv}");
-    if (r < 0)
-        goto out;
-    r = sd_bus_message_enter_container(reply, 'a', "{sv}");
-    if (r < 0) {
-        sd_bus_message_exit_container(reply);
-        goto out;
-    }
-
-    while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
-        const char *mkey;
-        sd_bus_message_read_basic(reply, 's', &mkey);
-
-        if (strcmp(mkey, "xesam:title") == 0) {
-            const char *t = NULL;
-            sd_bus_message_read(reply, "v", "s", &t);
-            if (t)
-                snprintf(out->title, sizeof(out->title), "%s", t);
-
-        } else if (strcmp(mkey, "xesam:artist") == 0) {
-            r = sd_bus_message_enter_container(reply, 'v', "as");
-            if (r >= 0) {
-                r = sd_bus_message_enter_container(reply, 'a', "s");
-                if (r >= 0) {
-                    const char *a = NULL;
-                    if (sd_bus_message_read_basic(reply, 's', &a) > 0 && a)
-                        snprintf(out->artist, sizeof(out->artist), "%s", a);
-                    while (sd_bus_message_read_basic(reply, 's', &a) > 0) {
-                    }
-                    sd_bus_message_exit_container(reply);
-                }
-                sd_bus_message_exit_container(reply);
-            }
-        } else {
-            sd_bus_message_skip(reply, "v");
-        }
-        sd_bus_message_exit_container(reply);
-    }
-    sd_bus_message_exit_container(reply);
-    sd_bus_message_exit_container(reply);
-
-out:
-    sd_bus_message_unref(reply);
-}
-
-static int read_player_state(sd_bus *bus, const char *busname, PlayerState *out) {
-    sd_bus_message *reply = NULL;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r;
-
-    memset(out, 0, sizeof(*out));
-    snprintf(out->status, sizeof(out->status), "Stopped");
-    out->volume = 0.0;
-
-    r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "GetAll", &err, &reply, "s",
-                           MPRIS_PLAYER_IF);
-    if (r < 0) {
-        sd_bus_error_free(&err);
         return -1;
-    }
 
     r = sd_bus_message_enter_container(reply, 'a', "{sv}");
     if (r < 0)
@@ -277,31 +215,112 @@ static int read_player_state(sd_bus *bus, const char *busname, PlayerState *out)
             const char *s = NULL;
             sd_bus_message_read(reply, "v", "s", &s);
             if (s)
-                snprintf(out->status, sizeof(out->status), "%s", s);
+                snprintf(p->status, sizeof(p->status), "%s", s);
         } else if (strcmp(key, "Volume") == 0) {
-            sd_bus_message_read(reply, "v", "d", &out->volume);
+            sd_bus_message_read(reply, "v", "d", &p->volume);
         } else {
             sd_bus_message_skip(reply, "v");
         }
         sd_bus_message_exit_container(reply);
     }
     sd_bus_message_exit_container(reply);
-
 out:
     sd_bus_message_unref(reply);
+
+    /* Get Metadata separately */
+    reply = NULL;
+    r = sd_bus_call_method(bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply, "ss",
+                           MPRIS_PLAYER_IF, "Metadata");
+    sd_bus_error_free(&err);
+    if (r < 0)
+        return 0;
+
+    r = sd_bus_message_enter_container(reply, 'v', "a{sv}");
+    if (r < 0)
+        goto out2;
+    r = sd_bus_message_enter_container(reply, 'a', "{sv}");
+    if (r < 0) {
+        sd_bus_message_exit_container(reply);
+        goto out2;
+    }
+
+    while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
+        const char *mkey;
+        sd_bus_message_read_basic(reply, 's', &mkey);
+        if (strcmp(mkey, "xesam:title") == 0) {
+            const char *t = NULL;
+            sd_bus_message_read(reply, "v", "s", &t);
+            if (t)
+                snprintf(p->title, sizeof(p->title), "%s", t);
+        } else if (strcmp(mkey, "xesam:artist") == 0) {
+            r = sd_bus_message_enter_container(reply, 'v', "as");
+            if (r >= 0) {
+                r = sd_bus_message_enter_container(reply, 'a', "s");
+                if (r >= 0) {
+                    const char *a = NULL;
+                    if (sd_bus_message_read_basic(reply, 's', &a) > 0 && a)
+                        snprintf(p->artist, sizeof(p->artist), "%s", a);
+                    while (sd_bus_message_read_basic(reply, 's', &a) > 0) {
+                    }
+                    sd_bus_message_exit_container(reply);
+                }
+                sd_bus_message_exit_container(reply);
+            }
+        } else {
+            sd_bus_message_skip(reply, "v");
+        }
+        sd_bus_message_exit_container(reply);
+    }
+    sd_bus_message_exit_container(reply);
+    sd_bus_message_exit_container(reply);
+out2:
+    sd_bus_message_unref(reply);
     return 0;
+}
+
+int mpris_resolve_unique(sd_bus *bus, MprisPlayer *p) {
+    sd_bus_message *reply = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int r = sd_bus_call_method(bus, DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &err, &reply,
+                               "s", p->busname);
+    sd_bus_error_free(&err);
+    if (r < 0)
+        return -1;
+
+    const char *owner = NULL;
+    sd_bus_message_read(reply, "s", &owner);
+    if (owner)
+        snprintf(p->unique_name, sizeof(p->unique_name), "%s", owner);
+    sd_bus_message_unref(reply);
+    return 0;
+}
+
+int mpris_resolve_pid(sd_bus *bus, MprisPlayer *p) {
+    sd_bus_creds *creds = NULL;
+    pid_t pid = 0;
+    int r = sd_bus_get_name_creds(bus, p->busname, SD_BUS_CREDS_PID, &creds);
+    if (r < 0)
+        return -1;
+
+    r = sd_bus_creds_get_pid(creds, &pid);
+    sd_bus_creds_unref(creds);
+    if (r >= 0)
+        p->pid = pid;
+    return r < 0 ? -1 : 0;
 }
 
 /* Emit helper */
 
 static void emit_state(sd_bus *bus, const char *busname, const char *shortname) {
-    PlayerState state;
-    if (read_player_state(bus, busname, &state) < 0) {
+    MprisPlayer player = {0};
+    snprintf(player.busname, sizeof(player.busname), "%s", busname);
+
+    if (mpris_fetch_player_state(bus, &player) < 0) {
         emit_player(STDOUT_FILENO, shortname, "", "", "Stopped", 0.0);
         return;
     }
-    read_metadata(bus, busname, &state);
-    emit_player(STDOUT_FILENO, shortname, state.title, state.artist, state.status, state.volume);
+    emit_player(STDOUT_FILENO, shortname, player.title, player.artist, player.status,
+                player.volume);
 }
 
 /* Commands */
@@ -337,8 +356,8 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
 
     /* cycle commands use their own logic */
     if (cmd == MPRIS_CMD_CYCLE_NEXT || cmd == MPRIS_CMD_CYCLE_PREV) {
-        PlayerEntry players[16];
-        int n = list_active_players(bus, NULL, players, 16);
+        MprisPlayer players[MPRIS_MAX_PLAYERS];
+        int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
 
         if (n == 0) {
             emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
@@ -382,24 +401,22 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
 
     /* status: list all active players with focused flag */
     if (cmd == MPRIS_CMD_STATUS) {
-        PlayerEntry players[16];
-        int n = list_active_players(bus, name, players, 16);
+        MprisPlayer players[MPRIS_MAX_PLAYERS];
+        int n = mpris_list_active_players(bus, name, players, MPRIS_MAX_PLAYERS);
 
         char focused[64] = {0};
         mpris_state_read(focused, sizeof(focused));
 
         cJSON *arr = cJSON_CreateArray();
         for (int i = 0; i < n; i++) {
-            PlayerState state;
-            read_player_state(bus, players[i].busname, &state);
-            read_metadata(bus, players[i].busname, &state);
+            mpris_fetch_player_state(bus, &players[i]);
 
             cJSON *item = cJSON_CreateObject();
             cJSON_AddStringToObject(item, "name", players[i].shortname);
-            cJSON_AddStringToObject(item, "title", state.title);
-            cJSON_AddStringToObject(item, "artist", state.artist);
-            cJSON_AddStringToObject(item, "status", state.status);
-            cJSON_AddNumberToObject(item, "volume", state.volume);
+            cJSON_AddStringToObject(item, "title", players[i].title);
+            cJSON_AddStringToObject(item, "artist", players[i].artist);
+            cJSON_AddStringToObject(item, "status", players[i].status);
+            cJSON_AddNumberToObject(item, "volume", players[i].volume);
             cJSON_AddBoolToObject(item, "focused", strcmp(players[i].shortname, focused) == 0);
             cJSON_AddItemToArray(arr, item);
         }
@@ -419,7 +436,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
             name = state_name;
     }
 
-    if (resolve_player(bus, name, busname, sizeof(busname)) < 0) {
+    if (mpris_resolve_player(bus, name, busname, sizeof(busname)) < 0) {
         const char *display = name ? name : "player";
         emit_player(STDOUT_FILENO, display, "", "", "Stopped", 0.0);
         sd_bus_unref(bus);

@@ -34,7 +34,7 @@
 #define MAX_SINKS 32
 #define MAX_STREAMS 64
 #define MAX_PW_CLIENTS 64
-#define MAX_PLAYERS 16
+#define MAX_PLAYERS MPRIS_MAX_PLAYERS
 #define MAX_CLIENTS SOCK_MAX_CLIENTS
 #define EVENT_QUEUE_SIZE 64
 #define EVENT_JSON_SIZE 8192
@@ -808,26 +808,12 @@ static const struct pw_registry_events registry_events_daemon = {
 
 /* MPRIS / D-Bus state */
 
-typedef struct {
-    char busname[128];
-    char unique_name[64];
-    pid_t pid;
-    char shortname[64];
-    char title[256];
-    char artist[256];
-    char status[32];
-    double volume;
-    bool has_stream_muted;
-    bool stream_muted;
-    bool needs_fetch; /* set by PW thread when metadata is missing; consumed on main thread */
-} PlayerState;
-
 typedef struct BusDaemon {
     sd_bus *bus;
     sd_bus_slot *props_slot;
     sd_bus_slot *name_slot;
     sd_bus_slot *switch_slot;
-    PlayerState players[MAX_PLAYERS];
+    MprisPlayer players[MAX_PLAYERS];
     int n_players;
     int wakeup_fd;
     char focused_player[64];
@@ -838,14 +824,14 @@ static pthread_mutex_t g_bus_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Player helpers */
 
-static PlayerState *bus_find_by_unique(BusDaemon *b, const char *unique) {
+static MprisPlayer *bus_find_by_unique(BusDaemon *b, const char *unique) {
     for (int i = 0; i < b->n_players; i++)
         if (b->players[i].unique_name[0] && strcmp(b->players[i].unique_name, unique) == 0)
             return &b->players[i];
     return NULL;
 }
 
-static PlayerState *bus_find_by_pid(BusDaemon *b, pid_t pid) {
+static MprisPlayer *bus_find_by_pid(BusDaemon *b, pid_t pid) {
     if (pid <= 0)
         return NULL;
     for (int i = 0; i < b->n_players; i++)
@@ -854,18 +840,11 @@ static PlayerState *bus_find_by_pid(BusDaemon *b, pid_t pid) {
     return NULL;
 }
 
-static PlayerState *bus_find_by_name(BusDaemon *b, const char *name) {
+static MprisPlayer *bus_find_by_name(BusDaemon *b, const char *name) {
     if (!name || !name[0])
         return NULL;
     for (int i = 0; i < b->n_players; i++) {
-        const char *player_name = b->players[i].shortname;
-        if (strcasecmp(player_name, name) == 0)
-            return &b->players[i];
-        size_t plen = strlen(player_name);
-        if (plen > 0 && strncasecmp(name, player_name, plen) == 0 && name[plen] == '.')
-            return &b->players[i];
-        size_t nlen = strlen(name);
-        if (nlen > 0 && strncasecmp(player_name, name, nlen) == 0 && player_name[nlen] == '.')
+        if (mpris_match_rank(b->players[i].shortname, name) > 0)
             return &b->players[i];
     }
     return NULL;
@@ -893,7 +872,7 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
 
     pthread_mutex_lock(&g_bus_lock);
     if (g_bus) {
-        PlayerState *p = NULL;
+        MprisPlayer *p = NULL;
         DaemonPwClient *client = NULL;
 
         if (pid > 0)
@@ -930,10 +909,10 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
                            true, muted);
 }
 
-static PlayerState *bus_add_player(BusDaemon *b, const char *busname) {
+static MprisPlayer *bus_add_player(BusDaemon *b, const char *busname) {
     if (b->n_players >= MAX_PLAYERS)
         return NULL;
-    PlayerState *p = &b->players[b->n_players++];
+    MprisPlayer *p = &b->players[b->n_players++];
     memset(p, 0, sizeof(*p));
     snprintf(p->busname, sizeof(p->busname), "%s", busname);
     mpris_short_name(busname, p->shortname, sizeof(p->shortname));
@@ -941,34 +920,7 @@ static PlayerState *bus_add_player(BusDaemon *b, const char *busname) {
     return p;
 }
 
-static void bus_resolve_unique(BusDaemon *b, PlayerState *p) {
-    sd_bus_message *reply = NULL;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r = sd_bus_call_method(b->bus, DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &err,
-                               &reply, "s", p->busname);
-    sd_bus_error_free(&err);
-    if (r < 0)
-        return;
-    const char *owner = NULL;
-    sd_bus_message_read(reply, "s", &owner);
-    if (owner)
-        snprintf(p->unique_name, sizeof(p->unique_name), "%s", owner);
-    sd_bus_message_unref(reply);
-}
-
-static void bus_resolve_pid(BusDaemon *b, PlayerState *p) {
-    sd_bus_creds *creds = NULL;
-    pid_t pid = 0;
-    int r = sd_bus_get_name_creds(b->bus, p->busname, SD_BUS_CREDS_PID, &creds);
-    if (r < 0)
-        return;
-    r = sd_bus_creds_get_pid(creds, &pid);
-    sd_bus_creds_unref(creds);
-    if (r >= 0)
-        p->pid = pid;
-}
-
-static void bus_emit_player(BusDaemon *b, PlayerState *p);
+static void bus_emit_player(BusDaemon *b, MprisPlayer *p);
 
 static void emit_player_switch(BusDaemon *b, const char *name) {
     s_copy(b->focused_player, sizeof(b->focused_player), name ? name : "");
@@ -986,7 +938,7 @@ static void emit_player_and_switch(BusDaemon *b, const char *name) {
         return;
     }
     emit_player_switch(b, name);
-    PlayerState *p = bus_find_by_name(b, name);
+    MprisPlayer *p = bus_find_by_name(b, name);
     if (p) {
         bus_emit_player(b, p);
     } else {
@@ -1015,7 +967,7 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
     pthread_mutex_unlock(&g_bus_lock);
 }
 
-static void bus_emit_player(BusDaemon *b, PlayerState *p) {
+static void bus_emit_player(BusDaemon *b, MprisPlayer *p) {
     push_player_event_full(p->shortname, p->title, p->artist, p->status, p->volume,
                            p->has_stream_muted, p->stream_muted);
     notify_main_thread(b->wakeup_fd);
@@ -1023,100 +975,11 @@ static void bus_emit_player(BusDaemon *b, PlayerState *p) {
 
 /* Fetch player state from D-Bus */
 
-static void bus_fetch_player_state(BusDaemon *b, PlayerState *p) {
-    sd_bus_message *reply = NULL;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r;
-
-    /* clear fields the fetch may not fill, so old values do not survive */
-    p->title[0] = '\0';
-    p->artist[0] = '\0';
-
-    /* GetAll for status + volume */
-    r = sd_bus_call_method(b->bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "GetAll", &err, &reply,
-                           "s", MPRIS_PLAYER_IF);
-    sd_bus_error_free(&err);
-    if (r < 0)
-        return;
-
-    r = sd_bus_message_enter_container(reply, 'a', "{sv}");
-    if (r < 0)
-        goto out;
-
-    while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
-        const char *key;
-        sd_bus_message_read_basic(reply, 's', &key);
-        if (strcmp(key, "PlaybackStatus") == 0) {
-            const char *s = NULL;
-            sd_bus_message_read(reply, "v", "s", &s);
-            if (s)
-                snprintf(p->status, sizeof(p->status), "%s", s);
-        } else if (strcmp(key, "Volume") == 0) {
-            sd_bus_message_read(reply, "v", "d", &p->volume);
-        } else {
-            sd_bus_message_skip(reply, "v");
-        }
-        sd_bus_message_exit_container(reply);
-    }
-    sd_bus_message_exit_container(reply);
-out:
-    sd_bus_message_unref(reply);
-
-    /* Get Metadata separately */
-    reply = NULL;
-    r = sd_bus_call_method(b->bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply,
-                           "ss", MPRIS_PLAYER_IF, "Metadata");
-    sd_bus_error_free(&err);
-    if (r < 0)
-        return;
-
-    r = sd_bus_message_enter_container(reply, 'v', "a{sv}");
-    if (r < 0)
-        goto out2;
-    r = sd_bus_message_enter_container(reply, 'a', "{sv}");
-    if (r < 0) {
-        sd_bus_message_exit_container(reply);
-        goto out2;
-    }
-
-    while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
-        const char *mkey;
-        sd_bus_message_read_basic(reply, 's', &mkey);
-        if (strcmp(mkey, "xesam:title") == 0) {
-            const char *t = NULL;
-            sd_bus_message_read(reply, "v", "s", &t);
-            if (t)
-                snprintf(p->title, sizeof(p->title), "%s", t);
-        } else if (strcmp(mkey, "xesam:artist") == 0) {
-            r = sd_bus_message_enter_container(reply, 'v', "as");
-            if (r >= 0) {
-                r = sd_bus_message_enter_container(reply, 'a', "s");
-                if (r >= 0) {
-                    const char *a = NULL;
-                    if (sd_bus_message_read_basic(reply, 's', &a) > 0 && a)
-                        snprintf(p->artist, sizeof(p->artist), "%s", a);
-                    while (sd_bus_message_read_basic(reply, 's', &a) > 0) {
-                    }
-                    sd_bus_message_exit_container(reply);
-                }
-                sd_bus_message_exit_container(reply);
-            }
-        } else {
-            sd_bus_message_skip(reply, "v");
-        }
-        sd_bus_message_exit_container(reply);
-    }
-    sd_bus_message_exit_container(reply);
-    sd_bus_message_exit_container(reply);
-out2:
-    sd_bus_message_unref(reply);
-}
-
 /* If any player was matched by the PW thread but had no title yet,
  * fetch full metadata now and re-emit.  Called on the main thread only,
  * after draining the event queue, so D-Bus calls are safe here. */
 static void bus_flush_pending_fetches(BusDaemon *b) {
-    PlayerState pending[MAX_PLAYERS];
+    MprisPlayer pending[MAX_PLAYERS];
     int n_pending = 0;
 
     pthread_mutex_lock(&g_bus_lock);
@@ -1129,11 +992,11 @@ static void bus_flush_pending_fetches(BusDaemon *b) {
     pthread_mutex_unlock(&g_bus_lock);
 
     for (int i = 0; i < n_pending; i++) {
-        PlayerState *p = &pending[i];
-        bus_fetch_player_state(b, p);
+        MprisPlayer *p = &pending[i];
+        mpris_fetch_player_state(b->bus, p);
 
         pthread_mutex_lock(&g_bus_lock);
-        PlayerState *orig = NULL;
+        MprisPlayer *orig = NULL;
         for (int j = 0; j < b->n_players; j++) {
             if (strcmp(b->players[j].busname, p->busname) == 0) {
                 orig = &b->players[j];
@@ -1169,7 +1032,7 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
 
     char busname[256] = {0};
     pthread_mutex_lock(&g_bus_lock);
-    PlayerState *p = bus_find_by_unique(b, sender);
+    MprisPlayer *p = bus_find_by_unique(b, sender);
     if (p)
         snprintf(busname, sizeof(busname), "%s", p->busname);
     pthread_mutex_unlock(&g_bus_lock);
@@ -1177,13 +1040,13 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
     if (!busname[0])
         return 0;
 
-    PlayerState tmp = {0};
+    MprisPlayer tmp = {0};
     snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
     snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
-    bus_fetch_player_state(b, &tmp);
+    mpris_fetch_player_state(b->bus, &tmp);
 
     pthread_mutex_lock(&g_bus_lock);
-    PlayerState *orig = NULL;
+    MprisPlayer *orig = NULL;
     for (int j = 0; j < b->n_players; j++) {
         if (strcmp(b->players[j].busname, busname) == 0) {
             orig = &b->players[j];
@@ -1215,7 +1078,7 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
     if (strlen(new_owner) > 0 && strlen(old_owner) == 0) {
         char busname[256] = {0};
         pthread_mutex_lock(&g_bus_lock);
-        PlayerState *p = bus_add_player(b, name);
+        MprisPlayer *p = bus_add_player(b, name);
         if (p)
             snprintf(busname, sizeof(busname), "%s", p->busname);
         pthread_mutex_unlock(&g_bus_lock);
@@ -1223,16 +1086,16 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
         if (!busname[0])
             return 0;
 
-        PlayerState tmp = {0};
+        MprisPlayer tmp = {0};
         snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
         mpris_short_name(busname, tmp.shortname, sizeof(tmp.shortname));
         snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
-        bus_resolve_unique(b, &tmp);
-        bus_resolve_pid(b, &tmp);
-        bus_fetch_player_state(b, &tmp);
+        mpris_resolve_unique(b->bus, &tmp);
+        mpris_resolve_pid(b->bus, &tmp);
+        mpris_fetch_player_state(b->bus, &tmp);
 
         pthread_mutex_lock(&g_bus_lock);
-        PlayerState *orig = NULL;
+        MprisPlayer *orig = NULL;
         for (int j = 0; j < b->n_players; j++) {
             if (strcmp(b->players[j].busname, busname) == 0) {
                 orig = &b->players[j];
@@ -1316,11 +1179,11 @@ static void bus_discover_players(BusDaemon *b) {
             continue;
 
         pthread_mutex_lock(&g_bus_lock);
-        PlayerState *p = bus_add_player(b, bname);
+        MprisPlayer *p = bus_add_player(b, bname);
         if (p) {
-            bus_resolve_unique(b, p);
-            bus_resolve_pid(b, p);
-            bus_fetch_player_state(b, p);
+            mpris_resolve_unique(b->bus, p);
+            mpris_resolve_pid(b->bus, p);
+            mpris_fetch_player_state(b->bus, p);
         }
         pthread_mutex_unlock(&g_bus_lock);
     }
@@ -1647,7 +1510,7 @@ int daemon_run(void) {
 
                 pthread_mutex_lock(&g_bus_lock);
                 for (int j = 0; j < bus.n_players && alive; j++) {
-                    PlayerState *p = &bus.players[j];
+                    MprisPlayer *p = &bus.players[j];
                     cJSON *root = cJSON_CreateObject();
                     cJSON_AddStringToObject(root, "type", "player");
                     cJSON_AddStringToObject(root, "name", p->shortname);

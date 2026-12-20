@@ -1,6 +1,10 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
+
+#include <systemd/sd-bus.h>
 
 /* One-shot MPRIS player operations via sd-bus.
  * NAME is a partial match: "spotify" matches "org.mpris.MediaPlayer2.spotify".
@@ -16,6 +20,42 @@ int mpris_oneshot_vol_up(const char *name);
 int mpris_oneshot_vol_down(const char *name);
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
+
+#define MPRIS_MAX_PLAYERS 16
+
+/* Player state shared by the daemon and the one-shot commands. The stream
+ * fields are only filled by the daemon. */
+typedef struct {
+    char busname[128];
+    char shortname[64];
+    char unique_name[64];
+    pid_t pid;
+    char title[256];
+    char artist[256];
+    char status[32];
+    double volume;
+    bool has_stream_muted;
+    bool stream_muted;
+    bool needs_fetch;
+} MprisPlayer;
+
+/* Resolve NAME to a full MPRIS bus name; the best match wins. */
+int mpris_resolve_player(sd_bus *bus, const char *name, char *buf, size_t len);
+
+/* List players that are Playing or Paused, optionally filtered by NAME. */
+int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out, int max);
+
+/* Rank a player name against NAME: 3 = exact, 2 = dot-component prefix,
+ * 1 = substring, 0 = no match. */
+int mpris_match_rank(const char *player, const char *name);
+
+/* Fill status, volume, title and artist from the player. Returns -1 when
+ * the player cannot be reached. */
+int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p);
+
+/* Fill unique_name / pid from the bus name. */
+int mpris_resolve_unique(sd_bus *bus, MprisPlayer *p);
+int mpris_resolve_pid(sd_bus *bus, MprisPlayer *p);
 
 /* Path to the focused-player state file ($XDG_RUNTIME_DIR/nyq.state),
  * or NULL when XDG_RUNTIME_DIR is unset. */
