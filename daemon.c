@@ -139,23 +139,27 @@ static void push_sink_switch_event(const char *name) {
     eq_push_json(root);
 }
 
-static void push_player_event_full(const char *shortname, const char *title, const char *artist,
-                                   const char *status, double volume, bool has_muted, bool muted) {
+static cJSON *player_to_json(const MprisPlayer *p) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "player");
-    cJSON_AddStringToObject(root, "name", shortname ? shortname : "");
-    cJSON_AddStringToObject(root, "title", title ? title : "");
-    cJSON_AddStringToObject(root, "artist", artist ? artist : "");
-    cJSON_AddStringToObject(root, "status", status ? status : "Stopped");
-    cJSON_AddNumberToObject(root, "volume", volume);
-    if (has_muted)
-        cJSON_AddBoolToObject(root, "muted", muted);
-    eq_push_json(root);
+    mpris_player_add_json(root, p);
+    return root;
 }
 
-static void push_player_event(const char *shortname, const char *title, const char *artist,
-                              const char *status, double volume) {
-    push_player_event_full(shortname, title, artist, status, volume, false, false);
+static void push_player_event(const MprisPlayer *p) {
+    eq_push_json(player_to_json(p));
+}
+
+/* Copy MPRIS-owned fields from src, keeping stream state already in dst. */
+static void player_merge_state(MprisPlayer *dst, const MprisPlayer *src) {
+    bool has_muted = dst->has_stream_muted;
+    bool muted = dst->stream_muted;
+    bool needs_fetch = dst->needs_fetch;
+
+    *dst = *src;
+    dst->has_stream_muted = has_muted;
+    dst->stream_muted = muted;
+    dst->needs_fetch = needs_fetch;
 }
 
 static void push_stream_event(const char *name, const char *event) {
@@ -855,20 +859,16 @@ static MprisPlayer *bus_find_by_name(BusDaemon *b, const char *name) {
  * have, and marks needs_fetch if the title is still empty so the main
  * thread can do a proper D-Bus round-trip. */
 static void push_stream_player_event(DaemonStream *stream, double volume, bool muted) {
-    char out_name[128] = {0};
-    char title[256] = {0};
-    char artist[256] = {0};
-    char status[32] = "Playing";
-    bool matched = false;
-    double event_volume = volume;
+    MprisPlayer event = {0};
+
+    s_copy(event.shortname, sizeof(event.shortname), stream->name[0] ? stream->name : "player");
+    s_copy(event.title, sizeof(event.title), stream->title);
+    s_copy(event.artist, sizeof(event.artist), stream->artist);
+    s_copy(event.status, sizeof(event.status), "Playing");
+    event.volume = volume;
 
     pid_t pid = stream->pid;
-    const char *name = stream->name;
     uint32_t client_id = stream->client_id;
-
-    s_copy(out_name, sizeof(out_name), name && name[0] ? name : "player");
-    s_copy(title, sizeof(title), stream->title);
-    s_copy(artist, sizeof(artist), stream->artist);
 
     pthread_mutex_lock(&g_bus_lock);
     if (g_bus) {
@@ -882,31 +882,25 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
             if (client && client->pid > 0)
                 p = bus_find_by_pid(g_bus, client->pid);
         }
-        if (!p && name && name[0])
-            p = bus_find_by_name(g_bus, name);
+        if (!p && stream->name[0])
+            p = bus_find_by_name(g_bus, stream->name);
         if (!p && client && client->app_name[0])
             p = bus_find_by_name(g_bus, client->app_name);
         if (p) {
-            s_copy(out_name, sizeof(out_name), p->shortname);
-            if (!stream->title[0] && p->title[0]) {
-                s_copy(title, sizeof(title), p->title);
-                s_copy(artist, sizeof(artist), p->artist);
-            }
-            s_copy(status, sizeof(status), p->status[0] ? p->status : "Stopped");
-            /* The stream level is a different quantity from the player's
-             * MPRIS Volume, so it must not overwrite it. */
-            event_volume = p->volume;
-            p->has_stream_muted = true;
-            p->stream_muted = muted;
-            if (!p->title[0])
-                p->needs_fetch = true;
-            matched = true;
+            event = *p;
+            if (stream->title[0])
+                s_copy(event.title, sizeof(event.title), stream->title);
+            if (stream->artist[0])
+                s_copy(event.artist, sizeof(event.artist), stream->artist);
+            event.has_stream_muted = true;
+            event.stream_muted = muted;
+            if (!event.title[0])
+                event.needs_fetch = true;
         }
     }
     pthread_mutex_unlock(&g_bus_lock);
 
-    push_player_event_full(out_name, title, artist, matched ? status : "Playing", event_volume,
-                           true, muted);
+    push_player_event(&event);
 }
 
 static MprisPlayer *bus_add_player(BusDaemon *b, const char *busname) {
@@ -951,7 +945,10 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
     for (int i = 0; i < b->n_players; i++) {
         if (strcmp(b->players[i].busname, busname) == 0) {
             bool was_focused = strcmp(b->players[i].shortname, b->focused_player) == 0;
-            push_player_event(b->players[i].shortname, "", "", "Stopped", 0.0);
+            MprisPlayer gone = {0};
+            s_copy(gone.shortname, sizeof(gone.shortname), b->players[i].shortname);
+            s_copy(gone.status, sizeof(gone.status), "Stopped");
+            push_player_event(&gone);
             b->players[i] = b->players[--b->n_players];
             if (b->n_players == 0) {
                 b->focused_player[0] = '\0';
@@ -968,8 +965,7 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
 }
 
 static void bus_emit_player(BusDaemon *b, MprisPlayer *p) {
-    push_player_event_full(p->shortname, p->title, p->artist, p->status, p->volume,
-                           p->has_stream_muted, p->stream_muted);
+    push_player_event(p);
     notify_main_thread(b->wakeup_fd);
 }
 
@@ -1004,10 +1000,7 @@ static void bus_flush_pending_fetches(BusDaemon *b) {
             }
         }
         if (orig) {
-            snprintf(orig->status, sizeof(orig->status), "%s", p->status);
-            orig->volume = p->volume;
-            snprintf(orig->title, sizeof(orig->title), "%s", p->title);
-            snprintf(orig->artist, sizeof(orig->artist), "%s", p->artist);
+            player_merge_state(orig, p);
             bus_emit_player(b, orig);
         }
         pthread_mutex_unlock(&g_bus_lock);
@@ -1054,10 +1047,7 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
         }
     }
     if (orig) {
-        snprintf(orig->status, sizeof(orig->status), "%s", tmp.status);
-        orig->volume = tmp.volume;
-        snprintf(orig->title, sizeof(orig->title), "%s", tmp.title);
-        snprintf(orig->artist, sizeof(orig->artist), "%s", tmp.artist);
+        player_merge_state(orig, &tmp);
         bus_emit_player(b, orig);
     }
     pthread_mutex_unlock(&g_bus_lock);
@@ -1103,12 +1093,7 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
             }
         }
         if (orig) {
-            orig->pid = tmp.pid;
-            snprintf(orig->unique_name, sizeof(orig->unique_name), "%s", tmp.unique_name);
-            snprintf(orig->status, sizeof(orig->status), "%s", tmp.status);
-            orig->volume = tmp.volume;
-            snprintf(orig->title, sizeof(orig->title), "%s", tmp.title);
-            snprintf(orig->artist, sizeof(orig->artist), "%s", tmp.artist);
+            player_merge_state(orig, &tmp);
             if (!b->focused_player[0])
                 emit_player_and_switch(b, orig->shortname);
             else
@@ -1509,19 +1494,8 @@ int daemon_run(void) {
                 pw_thread_loop_unlock(pw.loop);
 
                 pthread_mutex_lock(&g_bus_lock);
-                for (int j = 0; j < bus.n_players && alive; j++) {
-                    MprisPlayer *p = &bus.players[j];
-                    cJSON *root = cJSON_CreateObject();
-                    cJSON_AddStringToObject(root, "type", "player");
-                    cJSON_AddStringToObject(root, "name", p->shortname);
-                    cJSON_AddStringToObject(root, "title", p->title);
-                    cJSON_AddStringToObject(root, "artist", p->artist);
-                    cJSON_AddStringToObject(root, "status", p->status);
-                    cJSON_AddNumberToObject(root, "volume", p->volume);
-                    if (p->has_stream_muted)
-                        cJSON_AddBoolToObject(root, "muted", p->stream_muted);
-                    alive = queue_client_json(&clients[ci], root);
-                }
+                for (int j = 0; j < bus.n_players && alive; j++)
+                    alive = queue_client_json(&clients[ci], player_to_json(&bus.players[j]));
                 pthread_mutex_unlock(&g_bus_lock);
 
                 if (!alive)

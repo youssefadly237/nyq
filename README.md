@@ -69,6 +69,7 @@ nyq player-volume      [LEVEL|+DELTA|-DELTA] [NAME]
 nyq player-loop        [None|Track|Playlist] [NAME]
 nyq player-shuffle     [on|off] [NAME]
 nyq player-open        URI [NAME]
+nyq player-metadata    [NAME] [KEY...]
 nyq player-vol-up      [NAME]
 nyq player-vol-down    [NAME]
 nyq player-track-next  [NAME]
@@ -158,11 +159,22 @@ One-shot response to `nyq sink-status`.
   "title": "Scatterbrain",
   "artist": "Emei",
   "status": "Playing",
-  "volume": 1.0
+  "volume": 1.0,
+  "loop": "None",
+  "shuffle": false,
+  "rate": 1.0,
+  "can-control": true,
+  "can-play": true,
+  "can-pause": true,
+  "can-next": true,
+  "can-prev": true,
+  "can-seek": true
 }
 ```
 
-Emitted when a player appears, or when its title/artist/status/volume changes.
+Emitted when a player appears, or when its metadata/status/volume changes.
+`loop`, `shuffle`, `rate` and the `can-*` capabilities come from the MPRIS
+Player interface; `muted` is included when a PipeWire stream is matched.
 
 **Player removed:**
 

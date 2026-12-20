@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#include <cJSON.h>
 #include <systemd/sd-bus.h>
 
 /* One-shot MPRIS player operations via sd-bus.
@@ -28,6 +29,7 @@ int mpris_oneshot_volume(const char *level, const char *name);
 int mpris_oneshot_loop(const char *mode, const char *name);
 int mpris_oneshot_shuffle(const char *mode, const char *name);
 int mpris_oneshot_open(const char *uri, const char *name);
+int mpris_oneshot_metadata(int nargs, char *const *args);
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
 
@@ -45,6 +47,15 @@ typedef struct {
     char status[32];
     double volume;
     char trackid[256];
+    char loop_status[16];
+    double rate;
+    bool shuffle;
+    bool can_control;
+    bool can_play;
+    bool can_pause;
+    bool can_go_next;
+    bool can_go_prev;
+    bool can_seek;
     bool has_stream_muted;
     bool stream_muted;
     bool needs_fetch;
@@ -67,6 +78,10 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p);
 /* Fill unique_name / pid from the bus name. */
 int mpris_resolve_unique(sd_bus *bus, MprisPlayer *p);
 int mpris_resolve_pid(sd_bus *bus, MprisPlayer *p);
+
+/* Fill root with the player fields shared by the daemon events and the
+ * one-shot player list. */
+void mpris_player_add_json(cJSON *root, const MprisPlayer *p);
 
 /* Path to the focused-player state file ($XDG_RUNTIME_DIR/nyq.state),
  * or NULL when XDG_RUNTIME_DIR is unset. */

@@ -37,6 +37,7 @@ static void usage(void) {
                     "  player-loop        [None|Track|Playlist] [NAME]\n"
                     "  player-shuffle     [on|off] [NAME]\n"
                     "  player-open        URI [NAME]\n"
+                    "  player-metadata    [NAME] [KEY...]\n"
                     "  player-vol-up      [NAME]\n"
                     "  player-vol-down    [NAME]\n"
                     "  player-track-next  [NAME]\n"
@@ -122,6 +123,8 @@ int main(int argc, char *argv[]) {
         return mpris_oneshot_shuffle(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
     if (strcmp(cmd, "player-open") == 0)
         return mpris_oneshot_open(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    if (strcmp(cmd, "player-metadata") == 0)
+        return mpris_oneshot_metadata(argc - 2, argv + 2);
     if (strcmp(cmd, "player-position") == 0)
         return mpris_oneshot_position(name);
     if (strcmp(cmd, "player-seek") == 0)

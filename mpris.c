@@ -188,6 +188,112 @@ int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out,
 
 /* Read player state */
 
+static void read_bool(sd_bus_message *m, bool *out) {
+    int v = 0;
+    sd_bus_message_read(m, "v", "b", &v);
+    *out = v != 0;
+}
+
+/* Convert the variant at the current position to JSON, consuming it. */
+static cJSON *variant_to_json(sd_bus_message *m) {
+    char type = 0;
+    const char *contents = NULL;
+    if (sd_bus_message_peek_type(m, &type, &contents) < 0 || type != 'v' || !contents)
+        return NULL;
+
+    if (strcmp(contents, "s") == 0 || strcmp(contents, "o") == 0) {
+        const char *s = NULL;
+        sd_bus_message_read(m, "v", contents, &s);
+        return cJSON_CreateString(s ? s : "");
+    }
+    if (strcmp(contents, "b") == 0) {
+        int v = 0;
+        sd_bus_message_read(m, "v", "b", &v);
+        return cJSON_CreateBool(v != 0);
+    }
+    if (strcmp(contents, "d") == 0) {
+        double v = 0;
+        sd_bus_message_read(m, "v", "d", &v);
+        return cJSON_CreateNumber(v);
+    }
+    if (strcmp(contents, "x") == 0) {
+        int64_t v = 0;
+        sd_bus_message_read(m, "v", "x", &v);
+        return cJSON_CreateNumber((double)v);
+    }
+    if (strcmp(contents, "t") == 0) {
+        uint64_t v = 0;
+        sd_bus_message_read(m, "v", "t", &v);
+        return cJSON_CreateNumber((double)v);
+    }
+    if (strcmp(contents, "u") == 0) {
+        uint32_t v = 0;
+        sd_bus_message_read(m, "v", "u", &v);
+        return cJSON_CreateNumber(v);
+    }
+    if (strcmp(contents, "i") == 0) {
+        int32_t v = 0;
+        sd_bus_message_read(m, "v", "i", &v);
+        return cJSON_CreateNumber(v);
+    }
+    if (strcmp(contents, "as") == 0) {
+        if (sd_bus_message_enter_container(m, 'v', "as") < 0)
+            return NULL;
+
+        cJSON *arr = cJSON_CreateArray();
+        if (sd_bus_message_enter_container(m, 'a', "s") >= 0) {
+            const char *s = NULL;
+            while (sd_bus_message_read_basic(m, 's', &s) > 0) {
+                cJSON_AddItemToArray(arr, cJSON_CreateString(s ? s : ""));
+                s = NULL;
+            }
+            sd_bus_message_exit_container(m);
+        }
+        sd_bus_message_exit_container(m);
+        return arr;
+    }
+
+    sd_bus_message_skip(m, "v");
+    return NULL;
+}
+
+/* Metadata property as a JSON object, or NULL when unavailable. */
+static cJSON *fetch_metadata_json(sd_bus *bus, const char *busname) {
+    sd_bus_message *reply = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply, "ss",
+                               MPRIS_PLAYER_IF, "Metadata");
+    sd_bus_error_free(&err);
+    if (r < 0)
+        return NULL;
+
+    cJSON *meta = NULL;
+    if (sd_bus_message_enter_container(reply, 'v', "a{sv}") < 0)
+        goto out;
+    if (sd_bus_message_enter_container(reply, 'a', "{sv}") < 0) {
+        sd_bus_message_exit_container(reply);
+        goto out;
+    }
+
+    meta = cJSON_CreateObject();
+    while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
+        const char *key = NULL;
+        sd_bus_message_read_basic(reply, 's', &key);
+
+        cJSON *value = variant_to_json(reply);
+        if (key && value)
+            cJSON_AddItemToObject(meta, key, value);
+        else if (value)
+            cJSON_Delete(value);
+        sd_bus_message_exit_container(reply);
+    }
+    sd_bus_message_exit_container(reply);
+    sd_bus_message_exit_container(reply);
+out:
+    sd_bus_message_unref(reply);
+    return meta;
+}
+
 int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
     sd_bus_message *reply = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -197,6 +303,15 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
     p->title[0] = '\0';
     p->artist[0] = '\0';
     p->trackid[0] = '\0';
+    p->loop_status[0] = '\0';
+    p->rate = 1.0;
+    p->shuffle = false;
+    p->can_control = false;
+    p->can_play = false;
+    p->can_pause = false;
+    p->can_go_next = false;
+    p->can_go_prev = false;
+    p->can_seek = false;
     snprintf(p->status, sizeof(p->status), "%s", "Stopped");
 
     r = sd_bus_call_method(bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "GetAll", &err, &reply, "s",
@@ -220,6 +335,27 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
                 snprintf(p->status, sizeof(p->status), "%s", s);
         } else if (strcmp(key, "Volume") == 0) {
             sd_bus_message_read(reply, "v", "d", &p->volume);
+        } else if (strcmp(key, "Rate") == 0) {
+            sd_bus_message_read(reply, "v", "d", &p->rate);
+        } else if (strcmp(key, "LoopStatus") == 0) {
+            const char *s = NULL;
+            sd_bus_message_read(reply, "v", "s", &s);
+            if (s)
+                s_copy(p->loop_status, sizeof(p->loop_status), s);
+        } else if (strcmp(key, "Shuffle") == 0) {
+            read_bool(reply, &p->shuffle);
+        } else if (strcmp(key, "CanControl") == 0) {
+            read_bool(reply, &p->can_control);
+        } else if (strcmp(key, "CanPlay") == 0) {
+            read_bool(reply, &p->can_play);
+        } else if (strcmp(key, "CanPause") == 0) {
+            read_bool(reply, &p->can_pause);
+        } else if (strcmp(key, "CanGoNext") == 0) {
+            read_bool(reply, &p->can_go_next);
+        } else if (strcmp(key, "CanGoPrevious") == 0) {
+            read_bool(reply, &p->can_go_prev);
+        } else if (strcmp(key, "CanSeek") == 0) {
+            read_bool(reply, &p->can_seek);
         } else {
             sd_bus_message_skip(reply, "v");
         }
@@ -229,69 +365,25 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
 out:
     sd_bus_message_unref(reply);
 
-    /* Get Metadata separately */
-    reply = NULL;
-    r = sd_bus_call_method(bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply, "ss",
-                           MPRIS_PLAYER_IF, "Metadata");
-    sd_bus_error_free(&err);
-    if (r < 0)
+    cJSON *meta = fetch_metadata_json(bus, p->busname);
+    if (!meta)
         return 0;
 
-    r = sd_bus_message_enter_container(reply, 'v', "a{sv}");
-    if (r < 0)
-        goto out2;
-    r = sd_bus_message_enter_container(reply, 'a', "{sv}");
-    if (r < 0) {
-        sd_bus_message_exit_container(reply);
-        goto out2;
-    }
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(meta, "xesam:title");
+    if (cJSON_IsString(item) && item->valuestring)
+        s_copy(p->title, sizeof(p->title), item->valuestring);
 
-    while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
-        const char *mkey;
-        sd_bus_message_read_basic(reply, 's', &mkey);
-        if (strcmp(mkey, "xesam:title") == 0) {
-            const char *t = NULL;
-            sd_bus_message_read(reply, "v", "s", &t);
-            if (t)
-                snprintf(p->title, sizeof(p->title), "%s", t);
-        } else if (strcmp(mkey, "xesam:artist") == 0) {
-            r = sd_bus_message_enter_container(reply, 'v', "as");
-            if (r >= 0) {
-                r = sd_bus_message_enter_container(reply, 'a', "s");
-                if (r >= 0) {
-                    const char *a = NULL;
-                    if (sd_bus_message_read_basic(reply, 's', &a) > 0 && a)
-                        snprintf(p->artist, sizeof(p->artist), "%s", a);
-                    while (sd_bus_message_read_basic(reply, 's', &a) > 0) {
-                    }
-                    sd_bus_message_exit_container(reply);
-                }
-                sd_bus_message_exit_container(reply);
-            }
-        } else if (strcmp(mkey, "mpris:trackid") == 0) {
-            /* the spec says object path, but some players send a string */
-            const char *contents = NULL;
-            char type = 0;
-            const char *trackid = NULL;
-            if (sd_bus_message_peek_type(reply, &type, &contents) >= 0 && type == 'v') {
-                if (contents && strcmp(contents, "o") == 0)
-                    sd_bus_message_read(reply, "v", "o", &trackid);
-                else if (contents && strcmp(contents, "s") == 0)
-                    sd_bus_message_read(reply, "v", "s", &trackid);
-                else
-                    sd_bus_message_skip(reply, "v");
-            }
-            if (trackid)
-                snprintf(p->trackid, sizeof(p->trackid), "%s", trackid);
-        } else {
-            sd_bus_message_skip(reply, "v");
-        }
-        sd_bus_message_exit_container(reply);
-    }
-    sd_bus_message_exit_container(reply);
-    sd_bus_message_exit_container(reply);
-out2:
-    sd_bus_message_unref(reply);
+    item = cJSON_GetObjectItemCaseSensitive(meta, "xesam:artist");
+    if (cJSON_IsArray(item) && cJSON_GetArraySize(item) > 0)
+        item = cJSON_GetArrayItem(item, 0);
+    if (cJSON_IsString(item) && item->valuestring)
+        s_copy(p->artist, sizeof(p->artist), item->valuestring);
+
+    item = cJSON_GetObjectItemCaseSensitive(meta, "mpris:trackid");
+    if (cJSON_IsString(item) && item->valuestring)
+        s_copy(p->trackid, sizeof(p->trackid), item->valuestring);
+
+    cJSON_Delete(meta);
     return 0;
 }
 
@@ -327,6 +419,26 @@ int mpris_resolve_pid(sd_bus *bus, MprisPlayer *p) {
 }
 
 /* Emit helper */
+
+void mpris_player_add_json(cJSON *root, const MprisPlayer *p) {
+    cJSON_AddStringToObject(root, "name", p->shortname);
+    cJSON_AddStringToObject(root, "title", p->title);
+    cJSON_AddStringToObject(root, "artist", p->artist);
+    cJSON_AddStringToObject(root, "status", p->status[0] ? p->status : "Stopped");
+    cJSON_AddNumberToObject(root, "volume", p->volume);
+    if (p->has_stream_muted)
+        cJSON_AddBoolToObject(root, "muted", p->stream_muted);
+    cJSON_AddStringToObject(root, "loop", p->loop_status);
+    cJSON_AddBoolToObject(root, "shuffle", p->shuffle);
+    if (p->rate > 0)
+        cJSON_AddNumberToObject(root, "rate", p->rate);
+    cJSON_AddBoolToObject(root, "can-control", p->can_control);
+    cJSON_AddBoolToObject(root, "can-play", p->can_play);
+    cJSON_AddBoolToObject(root, "can-pause", p->can_pause);
+    cJSON_AddBoolToObject(root, "can-next", p->can_go_next);
+    cJSON_AddBoolToObject(root, "can-prev", p->can_go_prev);
+    cJSON_AddBoolToObject(root, "can-seek", p->can_seek);
+}
 
 static void emit_state(sd_bus *bus, const char *busname, const char *shortname) {
     MprisPlayer player = {0};
@@ -496,11 +608,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
             mpris_fetch_player_state(bus, &players[i]);
 
             cJSON *item = cJSON_CreateObject();
-            cJSON_AddStringToObject(item, "name", players[i].shortname);
-            cJSON_AddStringToObject(item, "title", players[i].title);
-            cJSON_AddStringToObject(item, "artist", players[i].artist);
-            cJSON_AddStringToObject(item, "status", players[i].status);
-            cJSON_AddNumberToObject(item, "volume", players[i].volume);
+            mpris_player_add_json(item, &players[i]);
             cJSON_AddBoolToObject(item, "focused", strcmp(players[i].shortname, focused) == 0);
             cJSON_AddItemToArray(arr, item);
         }
@@ -760,6 +868,77 @@ int mpris_oneshot_shuffle(const char *mode, const char *name) {
 }
 int mpris_oneshot_open(const char *uri, const char *name) {
     return mpris_oneshot_run(name, MPRIS_CMD_OPEN, uri);
+}
+/* Look up a metadata key, accepting the bare name ("album") as well as
+ * the full form ("xesam:album"). */
+static cJSON *metadata_item(cJSON *meta, const char *key) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(meta, key);
+    if (item)
+        return item;
+
+    char full[128];
+    snprintf(full, sizeof(full), "xesam:%s", key);
+    item = cJSON_GetObjectItemCaseSensitive(meta, full);
+    if (item)
+        return item;
+
+    snprintf(full, sizeof(full), "mpris:%s", key);
+    return cJSON_GetObjectItemCaseSensitive(meta, full);
+}
+
+int mpris_oneshot_metadata(int nargs, char *const *args) {
+    sd_bus *bus = NULL;
+    int r = sd_bus_open_user(&bus);
+    if (r < 0) {
+        fprintf(stderr, "nyq: sd_bus_open_user failed: %s\n", strerror(-r));
+        return -1;
+    }
+
+    char busname[128] = {0};
+    int first_key = 0;
+    if (nargs > 0 && mpris_resolve_player(bus, args[0], busname, sizeof(busname)) == 0) {
+        first_key = 1;
+    } else {
+        char state_name[64] = {0};
+        mpris_state_read(state_name, sizeof(state_name));
+        if (mpris_resolve_player(bus, state_name[0] ? state_name : NULL, busname, sizeof(busname)) <
+            0)
+            busname[0] = '\0';
+    }
+
+    if (!busname[0]) {
+        emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+        sd_bus_unref(bus);
+        return 0;
+    }
+
+    cJSON *meta = fetch_metadata_json(bus, busname);
+    if (!meta)
+        meta = cJSON_CreateObject();
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "metadata");
+    char shortname[64];
+    mpris_short_name(busname, shortname, sizeof(shortname));
+    cJSON_AddStringToObject(root, "name", shortname);
+
+    if (nargs > first_key) {
+        cJSON *filtered = cJSON_CreateObject();
+        for (int i = first_key; i < nargs; i++) {
+            cJSON *item = metadata_item(meta, args[i]);
+            if (item)
+                cJSON_AddItemToObject(filtered, args[i], cJSON_Duplicate(item, true));
+        }
+        cJSON_AddItemToObject(root, "metadata", filtered);
+        cJSON_Delete(meta);
+    } else {
+        cJSON_AddItemToObject(root, "metadata", meta);
+    }
+
+    emit_json(STDOUT_FILENO, root);
+    cJSON_Delete(root);
+    sd_bus_unref(bus);
+    return 0;
 }
 int mpris_oneshot_cycle_next(void) {
     return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_NEXT, NULL);
