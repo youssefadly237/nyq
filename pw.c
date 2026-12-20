@@ -31,12 +31,13 @@ typedef struct {
 /* State */
 
 typedef enum {
-    PHASE_WAIT_GLOBALS,     /* initial registry burst + metadata properties */
+    PHASE_WAIT_GLOBALS,     /* initial registry burst + metadata properties  */
     PHASE_WAIT_METADATA,    /* extra roundtrip to ensure metadata arrived    */
     PHASE_WAIT_BIND,        /* node + device bind roundtrip                  */
     PHASE_WAIT_ROUTES,      /* device Route enum roundtrip                   */
     PHASE_WAIT_PARAMS,      /* node Props enum                               */
-    PHASE_WAIT_PARAMS_SINK, /* iterating through sinks for status          */
+    PHASE_WAIT_PARAMS_SINK, /* iterating through sinks for status            */
+    PHASE_WAIT_CONFIRM,     /* set_param sent, waiting for the roundtrip     */
     PHASE_DONE,
 } Phase;
 
@@ -132,6 +133,11 @@ static void on_core_done(void *data, uint32_t id, int seq) {
     case PHASE_WAIT_PARAMS:
         finish(s);
         break;
+    case PHASE_WAIT_CONFIRM:
+        emit_sink(STDOUT_FILENO, s->level, s->muted);
+        s->phase = PHASE_DONE;
+        pw_main_loop_quit(s->loop);
+        break;
     case PHASE_WAIT_PARAMS_SINK:
         /* on_node_param() already advanced the index if a Props param
          * arrived; otherwise record zeros so we still make progress. */
@@ -216,7 +222,7 @@ static void on_node_param(void *data, int seq, uint32_t id, uint32_t index, uint
     (void)seq;
     (void)index;
     (void)next;
-    if (id != SPA_PARAM_Props || s->phase == PHASE_DONE)
+    if (id != SPA_PARAM_Props || s->phase == PHASE_DONE || s->phase == PHASE_WAIT_CONFIRM)
         return;
 
     uint32_t n_vals = 0, val_size = 0, val_type = 0;
@@ -246,6 +252,7 @@ static void on_node_param(void *data, int seq, uint32_t id, uint32_t index, uint
         }
         return;
     }
+
     finish(s);
 }
 
@@ -594,9 +601,9 @@ static void finish(PwState *s) {
         s->muted = new_mute;
     }
 
-    emit_sink(STDOUT_FILENO, s->level, s->muted);
-    s->phase = PHASE_DONE;
-    pw_main_loop_quit(s->loop);
+    /* print only once the server has applied it (or the roundtrip ends) */
+    s->phase = PHASE_WAIT_CONFIRM;
+    s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
 }
 
 /* Entry point */
