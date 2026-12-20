@@ -43,12 +43,12 @@ nyq listen --type player --player spotify
 ### Sink commands
 
 ```bash
-nyq sink-status
-nyq sink-vol-up
-nyq sink-vol-down
-nyq sink-mute
-nyq sink-next      # cycle to next sink
-nyq sink-prev      # cycle to previous sink
+nyq sink status
+nyq sink vol-up
+nyq sink vol-down
+nyq sink mute
+nyq sink next      # cycle to next sink
+nyq sink prev      # cycle to previous sink
 ```
 
 ### Player commands
@@ -57,25 +57,25 @@ nyq sink-prev      # cycle to previous sink
 `brave`).
 
 ```bash
-nyq player-status      [NAME]
-nyq player-play-pause  [NAME]
-nyq player-play        [NAME]
-nyq player-pause       [NAME]
-nyq player-stop        [NAME]
-nyq player-position    [NAME]             # print position in seconds
-nyq player-seek        OFFSET [NAME]      # relative seek, seconds (+/-)
-nyq player-seek-abs    POSITION [NAME]    # absolute seek, seconds
-nyq player-volume      [LEVEL|+DELTA|-DELTA] [NAME]
-nyq player-loop        [None|Track|Playlist] [NAME]
-nyq player-shuffle     [on|off] [NAME]
-nyq player-open        URI [NAME]
-nyq player-metadata    [NAME] [KEY...]
-nyq player-vol-up      [NAME]
-nyq player-vol-down    [NAME]
-nyq player-track-next  [NAME]
-nyq player-track-prev  [NAME]
-nyq player-cycle-next          # switch active player forward
-nyq player-cycle-prev          # switch active player backward
+nyq player status      [NAME]
+nyq player play-pause  [NAME]
+nyq player play        [NAME]
+nyq player pause       [NAME]
+nyq player stop        [NAME]
+nyq player position    [NAME]             # print position in seconds
+nyq player seek        OFFSET [NAME]      # relative seek, seconds (+/-)
+nyq player seek-abs    POSITION [NAME]    # absolute seek, seconds
+nyq player volume      [LEVEL|+DELTA|-DELTA] [NAME]
+nyq player loop        [None|Track|Playlist] [NAME]
+nyq player shuffle     [on|off] [NAME]
+nyq player open        URI [NAME]
+nyq player metadata    [NAME] [KEY...]
+nyq player vol-up      [NAME]
+nyq player vol-down    [NAME]
+nyq player next        [NAME]
+nyq player prev        [NAME]
+nyq player cycle-next          # switch active player forward
+nyq player cycle-prev          # switch active player backward
 ```
 
 ## Event format

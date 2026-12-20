@@ -10,40 +10,23 @@
 static void usage(void) {
     fprintf(stderr, "usage: nyq <command> [args]\n"
                     "\n"
-                    "daemon:\n"
                     "  daemon\n"
-                    "\n"
-                    "listen (requires daemon):\n"
                     "  listen [--type sink|player] [--player NAME]\n"
                     "\n"
-                    "sink commands:\n"
-                    "  sink-status\n"
-                    "  sink-vol-up\n"
-                    "  sink-vol-down\n"
-                    "  sink-mute\n"
-                    "  sink-next\n"
-                    "  sink-prev\n"
+                    "  sink status|vol-up|vol-down|mute|next|prev\n"
                     "\n"
-                    "player commands (NAME is optional partial match):\n"
-                    "  player-status      [NAME]\n"
-                    "  player-play-pause  [NAME]\n"
-                    "  player-play        [NAME]\n"
-                    "  player-pause       [NAME]\n"
-                    "  player-stop        [NAME]\n"
-                    "  player-position    [NAME]\n"
-                    "  player-seek        OFFSET [NAME]\n"
-                    "  player-seek-abs    POSITION [NAME]\n"
-                    "  player-volume      [LEVEL|+/-DELTA] [NAME]\n"
-                    "  player-loop        [None|Track|Playlist] [NAME]\n"
-                    "  player-shuffle     [on|off] [NAME]\n"
-                    "  player-open        URI [NAME]\n"
-                    "  player-metadata    [NAME] [KEY...]\n"
-                    "  player-vol-up      [NAME]\n"
-                    "  player-vol-down    [NAME]\n"
-                    "  player-track-next  [NAME]\n"
-                    "  player-track-prev  [NAME]\n"
-                    "  player-cycle-next\n"
-                    "  player-cycle-prev\n");
+                    "  player status|play|pause|play-pause|stop|next|prev [NAME]\n"
+                    "  player position [NAME]\n"
+                    "  player seek|seek-abs OFFSET [NAME]\n"
+                    "  player volume [LEVEL|+/-DELTA] [NAME]\n"
+                    "  player vol-up|vol-down [NAME]\n"
+                    "  player loop [None|Track|Playlist] [NAME]\n"
+                    "  player shuffle [on|off] [NAME]\n"
+                    "  player open URI [NAME]\n"
+                    "  player metadata [NAME] [KEY...]\n"
+                    "  player cycle-next|cycle-prev\n"
+                    "\n"
+                    "NAME is an optional partial match against the player name.\n");
 }
 
 static int cmd_listen(int argc, char *argv[]) {
@@ -66,6 +49,83 @@ static int cmd_listen(int argc, char *argv[]) {
     return 0;
 }
 
+static int cmd_sink(int argc, char *argv[]) {
+    if (argc < 3) {
+        usage();
+        return 1;
+    }
+
+    const char *verb = argv[2];
+    if (strcmp(verb, "status") == 0)
+        return pw_oneshot_status();
+    if (strcmp(verb, "vol-up") == 0)
+        return pw_oneshot_vol_up();
+    if (strcmp(verb, "vol-down") == 0)
+        return pw_oneshot_vol_down();
+    if (strcmp(verb, "mute") == 0)
+        return pw_oneshot_mute();
+    if (strcmp(verb, "next") == 0)
+        return pw_oneshot_sink_next();
+    if (strcmp(verb, "prev") == 0)
+        return pw_oneshot_sink_prev();
+
+    fprintf(stderr, "nyq: unknown sink command: %s\n", verb);
+    return 1;
+}
+
+static int cmd_player(int argc, char *argv[]) {
+    if (argc < 3) {
+        usage();
+        return 1;
+    }
+
+    const char *verb = argv[2];
+    const char *a1 = argc >= 4 ? argv[3] : NULL;
+    const char *a2 = argc >= 5 ? argv[4] : NULL;
+
+    if (strcmp(verb, "status") == 0)
+        return mpris_oneshot_status(a1);
+    if (strcmp(verb, "play") == 0)
+        return mpris_oneshot_play(a1);
+    if (strcmp(verb, "pause") == 0)
+        return mpris_oneshot_pause(a1);
+    if (strcmp(verb, "play-pause") == 0)
+        return mpris_oneshot_play_pause(a1);
+    if (strcmp(verb, "stop") == 0)
+        return mpris_oneshot_stop(a1);
+    if (strcmp(verb, "next") == 0)
+        return mpris_oneshot_track_next(a1);
+    if (strcmp(verb, "prev") == 0)
+        return mpris_oneshot_track_prev(a1);
+    if (strcmp(verb, "position") == 0)
+        return mpris_oneshot_position(a1);
+    if (strcmp(verb, "seek") == 0)
+        return mpris_oneshot_seek(a1, a2);
+    if (strcmp(verb, "seek-abs") == 0)
+        return mpris_oneshot_seek_abs(a1, a2);
+    if (strcmp(verb, "volume") == 0)
+        return mpris_oneshot_volume(a1, a2);
+    if (strcmp(verb, "vol-up") == 0)
+        return mpris_oneshot_vol_up(a1);
+    if (strcmp(verb, "vol-down") == 0)
+        return mpris_oneshot_vol_down(a1);
+    if (strcmp(verb, "loop") == 0)
+        return mpris_oneshot_loop(a1, a2);
+    if (strcmp(verb, "shuffle") == 0)
+        return mpris_oneshot_shuffle(a1, a2);
+    if (strcmp(verb, "open") == 0)
+        return mpris_oneshot_open(a1, a2);
+    if (strcmp(verb, "metadata") == 0)
+        return mpris_oneshot_metadata(argc - 3, argv + 3);
+    if (strcmp(verb, "cycle-next") == 0)
+        return mpris_oneshot_cycle_next();
+    if (strcmp(verb, "cycle-prev") == 0)
+        return mpris_oneshot_cycle_prev();
+
+    fprintf(stderr, "nyq: unknown player command: %s\n", verb);
+    return 1;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         usage();
@@ -73,72 +133,18 @@ int main(int argc, char *argv[]) {
     }
 
     const char *cmd = argv[1];
-    const char *name = argc >= 3 ? argv[2] : NULL;
 
-    /* daemon */
     if (strcmp(cmd, "daemon") == 0) {
         int r = daemon_run();
         sock_cleanup();
         return r;
     }
-
-    /* listen */
     if (strcmp(cmd, "listen") == 0)
         return cmd_listen(argc, argv);
-
-    /* sink */
-    if (strcmp(cmd, "sink-status") == 0)
-        return pw_oneshot_status();
-    if (strcmp(cmd, "sink-vol-up") == 0)
-        return pw_oneshot_vol_up();
-    if (strcmp(cmd, "sink-vol-down") == 0)
-        return pw_oneshot_vol_down();
-    if (strcmp(cmd, "sink-mute") == 0)
-        return pw_oneshot_mute();
-    if (strcmp(cmd, "sink-next") == 0)
-        return pw_oneshot_sink_next();
-    if (strcmp(cmd, "sink-prev") == 0)
-        return pw_oneshot_sink_prev();
-
-    /* player */
-    if (strcmp(cmd, "player-status") == 0)
-        return mpris_oneshot_status(name);
-    if (strcmp(cmd, "player-play-pause") == 0)
-        return mpris_oneshot_play_pause(name);
-    if (strcmp(cmd, "player-play") == 0)
-        return mpris_oneshot_play(name);
-    if (strcmp(cmd, "player-pause") == 0)
-        return mpris_oneshot_pause(name);
-    if (strcmp(cmd, "player-stop") == 0)
-        return mpris_oneshot_stop(name);
-    if (strcmp(cmd, "player-vol-up") == 0)
-        return mpris_oneshot_vol_up(name);
-    if (strcmp(cmd, "player-vol-down") == 0)
-        return mpris_oneshot_vol_down(name);
-    if (strcmp(cmd, "player-volume") == 0)
-        return mpris_oneshot_volume(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
-    if (strcmp(cmd, "player-loop") == 0)
-        return mpris_oneshot_loop(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
-    if (strcmp(cmd, "player-shuffle") == 0)
-        return mpris_oneshot_shuffle(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
-    if (strcmp(cmd, "player-open") == 0)
-        return mpris_oneshot_open(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
-    if (strcmp(cmd, "player-metadata") == 0)
-        return mpris_oneshot_metadata(argc - 2, argv + 2);
-    if (strcmp(cmd, "player-position") == 0)
-        return mpris_oneshot_position(name);
-    if (strcmp(cmd, "player-seek") == 0)
-        return mpris_oneshot_seek(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
-    if (strcmp(cmd, "player-seek-abs") == 0)
-        return mpris_oneshot_seek_abs(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
-    if (strcmp(cmd, "player-track-next") == 0)
-        return mpris_oneshot_track_next(name);
-    if (strcmp(cmd, "player-track-prev") == 0)
-        return mpris_oneshot_track_prev(name);
-    if (strcmp(cmd, "player-cycle-next") == 0)
-        return mpris_oneshot_cycle_next();
-    if (strcmp(cmd, "player-cycle-prev") == 0)
-        return mpris_oneshot_cycle_prev();
+    if (strcmp(cmd, "sink") == 0)
+        return cmd_sink(argc, argv);
+    if (strcmp(cmd, "player") == 0)
+        return cmd_player(argc, argv);
 
     fprintf(stderr, "nyq: unknown command: %s\n", cmd);
     usage();
