@@ -11,7 +11,7 @@ DEP = $(OBJ:.o=.d)
 BIN = nyq
 FMT = clang-format
 
-.PHONY: all clean lint format check
+.PHONY: all clean lint format check compdb
 
 all: $(BIN)
 
@@ -33,3 +33,6 @@ format:
 	$(FMT) -i $(SRC) $(HDR)
 
 check: lint all
+
+compdb:
+	bear -- $(MAKE) --always-make
