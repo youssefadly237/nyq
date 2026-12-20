@@ -38,6 +38,8 @@ int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *ar
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
 
+void mpris_set_format(const char *fmt);
+
 /* Print every MPRIS player name. */
 int mpris_list_players(void);
 

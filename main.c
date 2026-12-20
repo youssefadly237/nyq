@@ -17,6 +17,7 @@ static void usage(void) {
             "  sink status|vol-up|vol-down|mute|next|prev\n"
             "\n"
             "  player [--player=LIST] [--ignore-player=LIST] [--all-players] <verb> [args]\n"
+            "         [--format=TEMPLATE]\n"
             "\n"
             "  player verbs:\n"
             "    list\n"
@@ -43,8 +44,12 @@ static int cmd_listen(int argc, char *argv[]) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--type") == 0 && i + 1 < argc)
             type_filter = argv[++i];
+        else if (strncmp(argv[i], "--type=", 7) == 0)
+            type_filter = argv[i] + 7;
         else if (strcmp(argv[i], "--player") == 0 && i + 1 < argc)
             player_filter = argv[++i];
+        else if (strncmp(argv[i], "--player=", 9) == 0)
+            player_filter = argv[i] + 9;
     }
 
     int fd = sock_client_connect();
@@ -82,6 +87,7 @@ static int cmd_sink(int argc, char *argv[]) {
 
 static int cmd_player(int argc, char *argv[]) {
     MprisSelection sel = {0};
+    const char *format = NULL;
     char *rest[32];
     int nrest = 0;
 
@@ -97,6 +103,10 @@ static int cmd_player(int argc, char *argv[]) {
             sel.ignore = a + 16;
         } else if (strcmp(a, "--ignore-player") == 0 && i + 1 < argc) {
             sel.ignore = argv[++i];
+        } else if (strncmp(a, "--format=", 9) == 0) {
+            format = a + 9;
+        } else if (strcmp(a, "--format") == 0 && i + 1 < argc) {
+            format = argv[++i];
         } else if (nrest < (int)(sizeof(rest) / sizeof(rest[0]))) {
             rest[nrest++] = argv[i];
         }
@@ -106,6 +116,8 @@ static int cmd_player(int argc, char *argv[]) {
         usage();
         return 1;
     }
+
+    mpris_set_format(format);
 
     const char *verb = rest[0];
     const char *a1 = nrest >= 2 ? rest[1] : NULL;

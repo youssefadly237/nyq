@@ -1,5 +1,6 @@
 #include "mpris.h"
 #include "util.h"
+#include "format.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +20,27 @@
 #define DBUS_PATH "/org/freedesktop/DBus"
 
 #define MPRIS_MAX_TARGETS 32
+
+static const char *g_format = NULL;
+
+void mpris_set_format(const char *fmt) {
+    g_format = fmt;
+}
+
+/* Print root, rendered through the --format template when one is set. */
+static void mpris_emit(cJSON *root) {
+    if (g_format) {
+        char *line = format_render(g_format, root);
+        if (line) {
+            printf("%s\n", line);
+            free(line);
+        }
+        cJSON_Delete(root);
+        return;
+    }
+    emit_json(STDOUT_FILENO, root);
+    cJSON_Delete(root);
+}
 
 /* State file */
 
@@ -319,8 +341,12 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
         goto out;
 
     while (sd_bus_message_enter_container(reply, 'e', "sv") > 0) {
-        const char *key;
-        sd_bus_message_read_basic(reply, 's', &key);
+        const char *key = NULL;
+        if (sd_bus_message_read_basic(reply, 's', &key) <= 0 || !key) {
+            sd_bus_message_skip(reply, "v");
+            sd_bus_message_exit_container(reply);
+            continue;
+        }
 
         if (strcmp(key, "PlaybackStatus") == 0) {
             const char *s = NULL;
@@ -434,16 +460,31 @@ void mpris_player_add_json(cJSON *root, const MprisPlayer *p) {
     cJSON_AddBoolToObject(root, "can-seek", p->can_seek);
 }
 
+static void emit_stopped(void) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "player");
+    cJSON_AddStringToObject(root, "name", "player");
+    cJSON_AddStringToObject(root, "status", "Stopped");
+    mpris_emit(root);
+}
+
 static void emit_state(sd_bus *bus, const char *busname, const char *shortname) {
     MprisPlayer player = {0};
     s_copy(player.busname, sizeof(player.busname), busname);
 
     if (mpris_fetch_player_state(bus, &player) < 0) {
-        emit_player(STDOUT_FILENO, shortname, "", "", "Stopped", 0.0);
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "player");
+        cJSON_AddStringToObject(root, "name", shortname);
+        cJSON_AddStringToObject(root, "status", "Stopped");
+        mpris_emit(root);
         return;
     }
-    emit_player(STDOUT_FILENO, shortname, player.title, player.artist, player.status,
-                player.volume);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "player");
+    mpris_player_add_json(root, &player);
+    mpris_emit(root);
 }
 
 /* Commands */
@@ -728,8 +769,7 @@ static void run_action(sd_bus *bus, const char *busname, MprisCmd cmd, const cha
         cJSON_AddStringToObject(root, "type", "loop");
         cJSON_AddStringToObject(root, "name", pname);
         cJSON_AddStringToObject(root, "loop", value);
-        emit_json(STDOUT_FILENO, root);
-        cJSON_Delete(root);
+        mpris_emit(root);
         return;
     }
     case MPRIS_CMD_SHUFFLE: {
@@ -755,8 +795,7 @@ static void run_action(sd_bus *bus, const char *busname, MprisCmd cmd, const cha
         cJSON_AddStringToObject(root, "type", "shuffle");
         cJSON_AddStringToObject(root, "name", pname);
         cJSON_AddBoolToObject(root, "shuffle", value);
-        emit_json(STDOUT_FILENO, root);
-        cJSON_Delete(root);
+        mpris_emit(root);
         return;
     }
     default:
@@ -786,7 +825,7 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
         int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
 
         if (n == 0) {
-            emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+            emit_stopped();
             sd_bus_unref(bus);
             return 0;
         }
@@ -839,10 +878,22 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
             cJSON *item = cJSON_CreateObject();
             mpris_player_add_json(item, &players[i]);
             cJSON_AddBoolToObject(item, "focused", strcmp(players[i].shortname, focused) == 0);
-            cJSON_AddItemToArray(arr, item);
+            if (g_format) {
+                char *line = format_render(g_format, item);
+                if (line) {
+                    printf("%s\n", line);
+                    free(line);
+                }
+                cJSON_Delete(item);
+            } else {
+                cJSON_AddItemToArray(arr, item);
+            }
         }
 
-        emit_player_list(STDOUT_FILENO, arr);
+        if (g_format)
+            cJSON_Delete(arr);
+        else
+            emit_player_list(STDOUT_FILENO, arr);
         sd_bus_unref(bus);
         return 0;
     }
@@ -852,7 +903,7 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
 
     if (cmd == MPRIS_CMD_POSITION) {
         if (n == 0) {
-            emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+            emit_stopped();
         } else {
             sd_bus_message *preply = NULL;
             int64_t pos_us = 0;
@@ -868,8 +919,7 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
                 mpris_short_name(targets[0], pname, sizeof(pname));
                 cJSON_AddStringToObject(root, "name", pname);
                 cJSON_AddNumberToObject(root, "position", (double)pos_us / 1000000.0);
-                emit_json(STDOUT_FILENO, root);
-                cJSON_Delete(root);
+                mpris_emit(root);
             }
         }
         sd_bus_unref(bus);
@@ -877,7 +927,7 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
     }
 
     if (n == 0) {
-        emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+        emit_stopped();
     } else {
         for (int i = 0; i < n; i++)
             run_action(bus, targets[i], cmd, arg);
@@ -906,7 +956,7 @@ int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *ar
     char targets[MPRIS_MAX_TARGETS][128];
     int n = select_targets(bus, sel, targets, MPRIS_MAX_TARGETS);
     if (n == 0) {
-        emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+        emit_stopped();
         sd_bus_unref(bus);
         return 0;
     }
@@ -916,11 +966,8 @@ int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *ar
         if (!meta)
             meta = cJSON_CreateObject();
 
-        cJSON *root = cJSON_CreateObject();
-        cJSON_AddStringToObject(root, "type", "metadata");
         char pname[64];
         mpris_short_name(targets[t], pname, sizeof(pname));
-        cJSON_AddStringToObject(root, "name", pname);
 
         if (nargs > 0) {
             cJSON *filtered = cJSON_CreateObject();
@@ -929,14 +976,37 @@ int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *ar
                 if (item)
                     cJSON_AddItemToObject(filtered, args[i], cJSON_Duplicate(item, true));
             }
-            cJSON_AddItemToObject(root, "metadata", filtered);
             cJSON_Delete(meta);
-        } else {
-            cJSON_AddItemToObject(root, "metadata", meta);
+            meta = filtered;
         }
 
-        emit_json(STDOUT_FILENO, root);
-        cJSON_Delete(root);
+        if (g_format) {
+            cJSON *ctx = cJSON_Duplicate(meta, true);
+            cJSON_AddStringToObject(ctx, "name", pname);
+            cJSON *len = cJSON_GetObjectItemCaseSensitive(meta, "mpris:length");
+            if (cJSON_IsNumber(len))
+                cJSON_AddNumberToObject(ctx, "length", len->valuedouble / 1000000.0);
+            cJSON *mi = NULL;
+            cJSON_ArrayForEach(mi, meta) {
+                const char *colon = strchr(mi->string, ':');
+                if (colon && !cJSON_GetObjectItemCaseSensitive(ctx, colon + 1))
+                    cJSON_AddItemToObject(ctx, colon + 1, cJSON_Duplicate(mi, true));
+            }
+            char *line = format_render(g_format, ctx);
+            if (line) {
+                printf("%s\n", line);
+                free(line);
+            }
+            cJSON_Delete(ctx);
+            cJSON_Delete(meta);
+        } else {
+            cJSON *root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "type", "metadata");
+            cJSON_AddStringToObject(root, "name", pname);
+            cJSON_AddItemToObject(root, "metadata", meta);
+            emit_json(STDOUT_FILENO, root);
+            cJSON_Delete(root);
+        }
     }
 
     sd_bus_unref(bus);
@@ -958,14 +1028,28 @@ int mpris_list_players(void) {
     for (int i = 0; i < n; i++) {
         char pname[64];
         mpris_short_name(names[i], pname, sizeof(pname));
-        cJSON_AddItemToArray(arr, cJSON_CreateString(pname));
+        if (g_format) {
+            cJSON *ctx = cJSON_CreateObject();
+            cJSON_AddStringToObject(ctx, "name", pname);
+            char *line = format_render(g_format, ctx);
+            if (line) {
+                printf("%s\n", line);
+                free(line);
+            }
+            cJSON_Delete(ctx);
+        } else {
+            cJSON_AddItemToArray(arr, cJSON_CreateString(pname));
+        }
     }
 
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "player-names");
-    cJSON_AddItemToObject(root, "players", arr);
-    emit_json(STDOUT_FILENO, root);
-    cJSON_Delete(root);
+    if (!g_format) {
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "player-names");
+        cJSON_AddItemToObject(root, "players", arr);
+        mpris_emit(root);
+    } else {
+        cJSON_Delete(arr);
+    }
     sd_bus_unref(bus);
     return 0;
 }

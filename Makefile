@@ -1,11 +1,10 @@
-CC       = gcc
 CFLAGS   ?= -O2 -g
 CFLAGS   += -Wall -Wextra -std=c11
 CPPFLAGS += -D_GNU_SOURCE $(shell pkg-config --cflags libpipewire-0.3 libcjson)
 LDLIBS   += -lm $(shell pkg-config --libs libpipewire-0.3 libcjson) -lsystemd -lpthread
 
-SRC = main.c util.c pw.c mpris.c sock.c daemon.c
-HDR = util.h pw.h mpris.h sock.h daemon.h
+SRC = main.c util.c pw.c mpris.c sock.c daemon.c format.c
+HDR = util.h pw.h mpris.h sock.h daemon.h format.h
 OBJ = $(SRC:.c=.o)
 DEP = $(OBJ:.o=.d)
 BIN = nyq

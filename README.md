@@ -62,6 +62,18 @@ Player commands accept selection options anywhere after `player`:
 Without `--player`, the focused player (from `nyq.state`) is preferred, then
 any other player.
 
+`--format=TEMPLATE` replaces the JSON output with a rendered line. Variables
+are the fields of the command's JSON output (metadata keys for `metadata`),
+with the functions `lc`, `uc`, `duration` (seconds to `m:ss`), `trunc(value, n)`
+and `default(value, fallback)`. `keys()` prints the variable names available
+for the current command and player:
+
+```bash
+nyq player status --format '{{ status }}: {{ artist }} - {{ title }}'
+nyq player metadata --format '{{ album }} - {{ duration(length) }}'
+nyq player metadata --format '{{ keys() }}'
+```
+
 ```bash
 nyq player list
 nyq player status
