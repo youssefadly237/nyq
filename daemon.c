@@ -2,6 +2,7 @@
 #include "util.h"
 #include "sock.h"
 #include "mpris.h"
+#include "pw.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +38,6 @@
 #define MAX_PLAYERS MPRIS_MAX_PLAYERS
 #define MAX_CLIENTS SOCK_MAX_CLIENTS
 #define EVENT_QUEUE_SIZE 64
-#define EVENT_JSON_SIZE 8192
 
 #define WAKEUP_BYTE 'e'
 
@@ -51,7 +51,7 @@
 /* Event queue (PW thread -> main thread) */
 
 typedef struct {
-    char json[EVENT_JSON_SIZE];
+    char *json;
 } Event;
 
 typedef struct {
@@ -62,32 +62,39 @@ typedef struct {
 
 static EventQueue eq = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-static void eq_push(const char *json) {
+/* Takes ownership of json. */
+static void eq_push(char *json) {
     pthread_mutex_lock(&eq.lock);
     int next = (eq.tail + 1) % EVENT_QUEUE_SIZE;
     if (next != eq.head) {
-        snprintf(eq.items[eq.tail].json, sizeof(eq.items[eq.tail].json), "%s", json);
+        eq.items[eq.tail].json = json;
+        json = NULL;
         eq.tail = next;
-    } else {
+    }
+    pthread_mutex_unlock(&eq.lock);
+
+    if (json) {
         static bool warned = false;
         if (!warned) {
             log_warn("event queue full, dropping events");
             warned = true;
         }
+        free(json);
     }
-    pthread_mutex_unlock(&eq.lock);
 }
 
-static int eq_pop(char *out, int len) {
+/* Returns the oldest event (caller frees) or NULL. */
+static char *eq_pop(void) {
     pthread_mutex_lock(&eq.lock);
     if (eq.head == eq.tail) {
         pthread_mutex_unlock(&eq.lock);
-        return 0;
+        return NULL;
     }
-    s_copy(out, len, eq.items[eq.head].json);
+    char *json = eq.items[eq.head].json;
+    eq.items[eq.head].json = NULL;
     eq.head = (eq.head + 1) % EVENT_QUEUE_SIZE;
     pthread_mutex_unlock(&eq.lock);
-    return 1;
+    return json;
 }
 
 /* JSON helpers using cJSON */
@@ -95,41 +102,12 @@ static int eq_pop(char *out, int len) {
 /* Serialize a cJSON object to a newline-terminated string and push
  * it onto the event queue. Frees root. */
 static void eq_push_json(cJSON *root) {
-    char *str = cJSON_PrintUnformatted(root);
+    char *line = json_line(root);
     cJSON_Delete(root);
-    if (!str)
+    if (!line)
         return;
 
-    /* append newline */
-    size_t len = strlen(str);
-    if (len + 2 < EVENT_JSON_SIZE) {
-        char buf[EVENT_JSON_SIZE];
-        memcpy(buf, str, len);
-        buf[len] = '\n';
-        buf[len + 1] = '\0';
-        eq_push(buf);
-    } else {
-        static bool warned = false;
-        if (!warned) {
-            log_warn("event too large, dropping events");
-            warned = true;
-        }
-    }
-    cJSON_free(str);
-}
-
-static void push_sink_event(const char *name, const char *nick, float level, bool muted,
-                            bool is_default) {
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "sink");
-    cJSON_AddStringToObject(root, "name", name);
-    if (nick && nick[0])
-        cJSON_AddStringToObject(root, "nick", nick);
-    cJSON_AddNumberToObject(root, "level", (double)level);
-    cJSON_AddBoolToObject(root, "muted", muted);
-    cJSON_AddStringToObject(root, "icon", volume_icon(level, muted));
-    cJSON_AddBoolToObject(root, "default", is_default);
-    eq_push_json(root);
+    eq_push(line);
 }
 
 static void push_sink_switch_event(const char *name) {
@@ -162,14 +140,6 @@ static void player_merge_state(MprisPlayer *dst, const MprisPlayer *src) {
     dst->needs_fetch = needs_fetch;
 }
 
-static void push_stream_event(const char *name, const char *event) {
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "stream");
-    cJSON_AddStringToObject(root, "name", name ? name : "");
-    cJSON_AddStringToObject(root, "event", event);
-    eq_push_json(root);
-}
-
 /* PipeWire daemon state */
 
 typedef struct {
@@ -180,41 +150,73 @@ typedef struct {
     char process_binary[128];
 } DaemonPwClient;
 
+/* Fields shared by every tracked node */
 typedef struct {
     uint32_t id;
-    uint32_t device_id;
-    char name[256];
-    char nick[256];
     struct pw_node *node;
     struct spa_hook proxy_listener;
     struct spa_hook node_listener;
+    float level;
+    bool muted;
+    uint32_t n_channels;
+    bool subscribed;
+    void (*emit)(void *self);
+} DaemonNode;
+
+typedef struct {
+    DaemonNode base;
+    uint32_t device_id;
+    char name[256];
+    char nick[256];
     struct pw_device *device;
     struct spa_hook device_listener;
     struct spa_hook device_proxy_listener;
     int route_index;
     int card_device;
-    float level;
-    bool muted;
-    uint32_t n_channels;
-    bool subscribed;
 } DaemonSink;
 
 typedef struct {
-    uint32_t id;
+    DaemonNode base;
     uint32_t client_id;
     pid_t pid;
     char name[128];
     char node_name[256];
     char title[256];
     char artist[256];
-    struct pw_node *node;
-    struct spa_hook proxy_listener;
-    struct spa_hook node_listener;
-    float level;
-    bool muted;
-    uint32_t n_channels;
-    bool subscribed;
 } DaemonStream;
+
+static cJSON *sink_to_json(const DaemonSink *sink, bool is_default) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "sink");
+    cJSON_AddStringToObject(root, "name", sink->name);
+    if (sink->nick[0])
+        cJSON_AddStringToObject(root, "nick", sink->nick);
+    cJSON_AddNumberToObject(root, "level", (double)sink->base.level);
+    cJSON_AddBoolToObject(root, "muted", sink->base.muted);
+    cJSON_AddStringToObject(root, "icon", volume_icon(sink->base.level, sink->base.muted));
+    cJSON_AddBoolToObject(root, "default", is_default);
+    return root;
+}
+
+static void push_sink_event(const DaemonSink *sink, bool is_default) {
+    eq_push_json(sink_to_json(sink, is_default));
+}
+
+static cJSON *stream_to_json(const DaemonStream *stream, const char *event) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "stream");
+    cJSON_AddStringToObject(root, "name", stream->name);
+    cJSON_AddStringToObject(root, "event", event);
+    if (stream->title[0])
+        cJSON_AddStringToObject(root, "title", stream->title);
+    if (stream->artist[0])
+        cJSON_AddStringToObject(root, "artist", stream->artist);
+    return root;
+}
+
+static void push_stream_event(const DaemonStream *stream, const char *event) {
+    eq_push_json(stream_to_json(stream, event));
+}
 
 typedef struct {
     struct pw_thread_loop *loop;
@@ -325,17 +327,9 @@ static void on_device_param_daemon(void *data, int seq, uint32_t id, uint32_t in
     if (id != SPA_PARAM_Route || !param)
         return;
 
-    uint32_t route_idx = UINT32_MAX;
-    uint32_t route_device = UINT32_MAX;
-    uint32_t direction = UINT32_MAX;
-
-    spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamRoute, NULL, SPA_PARAM_ROUTE_index,
-                         SPA_POD_OPT_Int(&route_idx), SPA_PARAM_ROUTE_device,
-                         SPA_POD_OPT_Int(&route_device), SPA_PARAM_ROUTE_direction,
-                         SPA_POD_OPT_Id(&direction));
-
-    if (direction == (uint32_t)SPA_DIRECTION_OUTPUT && route_idx != UINT32_MAX &&
-        route_device != UINT32_MAX) {
+    uint32_t route_idx = 0, route_device = 0, direction = UINT32_MAX;
+    if (pw_parse_route(param, &route_idx, &route_device, &direction) == 0 &&
+        direction == (uint32_t)SPA_DIRECTION_OUTPUT) {
         sink->route_index = (int)route_idx;
         sink->card_device = (int)route_device;
     }
@@ -350,45 +344,39 @@ static const struct pw_device_events device_events_daemon = {
 
 static void on_node_param_daemon(void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
                                  const struct spa_pod *param) {
-    DaemonSink *sink = data;
+    DaemonNode *obj = data;
     (void)seq;
     (void)index;
     (void)next;
     if (id != SPA_PARAM_Props || !param)
         return;
 
-    uint32_t n_vals = 0, val_size = 0, val_type = 0;
-    const void *arr_body = NULL;
-    bool muted = sink->muted;
+    const float *vols = NULL;
+    uint32_t n_vals = 0;
+    bool muted = obj->muted;
 
-    spa_pod_parse_object(param, SPA_TYPE_OBJECT_Props, NULL, SPA_PROP_channelVolumes,
-                         SPA_POD_OPT_Array(&val_size, &val_type, &n_vals, &arr_body), SPA_PROP_mute,
-                         SPA_POD_OPT_Bool(&muted));
-
-    bool have_volumes = arr_body && val_type == SPA_TYPE_Float && n_vals > 0;
-    if (!have_volumes && sink->n_channels == 0)
+    bool have_volumes = pw_parse_volumes(param, &vols, &n_vals, &muted) == 0;
+    if (!have_volumes && obj->n_channels == 0)
         return;
 
-    float new_level = sink->level;
-    uint32_t new_channels = sink->n_channels;
+    float new_level = obj->level;
+    uint32_t new_channels = obj->n_channels;
     if (have_volumes) {
-        float *vols = (float *)arr_body;
         new_level = linear_to_perceptual(vols[0]);
         new_channels = n_vals;
     }
 
-    if (new_level == sink->level && muted == sink->muted && sink->n_channels == new_channels)
+    if (new_level == obj->level && muted == obj->muted && obj->n_channels == new_channels)
         return;
 
-    sink->level = new_level;
-    sink->muted = muted;
-    sink->n_channels = new_channels;
+    obj->level = new_level;
+    obj->muted = muted;
+    obj->n_channels = new_channels;
 
-    if (!g_pw)
+    if (!g_pw || !obj->emit)
         return;
 
-    bool is_default = strcmp(sink->name, g_pw->default_name) == 0;
-    push_sink_event(sink->name, sink->nick, sink->level, sink->muted, is_default);
+    obj->emit(obj);
     notify_main_thread(g_pw->wakeup_fd);
 }
 
@@ -401,7 +389,7 @@ static void on_sink_info_daemon(void *data, const struct pw_node_info *info) {
         snprintf(sink->nick, sizeof(sink->nick), "%s", n);
         if (g_pw) {
             bool def = strcmp(sink->name, g_pw->default_name) == 0;
-            push_sink_event(sink->name, sink->nick, sink->level, sink->muted, def);
+            push_sink_event(sink, def);
             notify_main_thread(g_pw->wakeup_fd);
         }
     }
@@ -413,49 +401,17 @@ static const struct pw_node_events node_events_daemon = {
     .param = on_node_param_daemon,
 };
 
-/* Stream node callbacks */
+/* Per-type emit callbacks used by on_node_param_daemon() */
 
-static void on_stream_param_daemon(void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
-                                   const struct spa_pod *param) {
-    DaemonStream *stream = data;
-    (void)seq;
-    (void)index;
-    (void)next;
-    if (id != SPA_PARAM_Props || !param)
-        return;
+static void sink_emit(void *self) {
+    DaemonSink *sink = self;
+    bool is_default = strcmp(sink->name, g_pw->default_name) == 0;
+    push_sink_event(sink, is_default);
+}
 
-    uint32_t n_vals = 0, val_size = 0, val_type = 0;
-    const void *arr_body = NULL;
-    bool muted = stream->muted;
-
-    spa_pod_parse_object(param, SPA_TYPE_OBJECT_Props, NULL, SPA_PROP_channelVolumes,
-                         SPA_POD_OPT_Array(&val_size, &val_type, &n_vals, &arr_body), SPA_PROP_mute,
-                         SPA_POD_OPT_Bool(&muted));
-
-    bool have_volumes = arr_body && val_type == SPA_TYPE_Float && n_vals > 0;
-    if (!have_volumes && stream->n_channels == 0)
-        return;
-
-    float new_level = stream->level;
-    uint32_t new_channels = stream->n_channels;
-    if (have_volumes) {
-        float *vols = (float *)arr_body;
-        new_level = linear_to_perceptual(vols[0]);
-        new_channels = n_vals;
-    }
-
-    if (new_level == stream->level && muted == stream->muted && stream->n_channels == new_channels)
-        return;
-
-    stream->level = new_level;
-    stream->muted = muted;
-    stream->n_channels = new_channels;
-
-    if (!g_pw)
-        return;
-
-    push_stream_player_event(stream, (double)stream->level, stream->muted);
-    notify_main_thread(g_pw->wakeup_fd);
+static void stream_emit(void *self) {
+    DaemonStream *stream = self;
+    push_stream_player_event(stream, (double)stream->base.level, stream->base.muted);
 }
 
 /* Re-run name resolution whenever PipeWire delivers updated node props.
@@ -472,7 +428,7 @@ static void on_stream_info_daemon(void *data, const struct pw_node_info *info) {
 static const struct pw_node_events stream_node_events_daemon = {
     PW_VERSION_NODE_EVENTS,
     .info = on_stream_info_daemon,
-    .param = on_stream_param_daemon,
+    .param = on_node_param_daemon,
 };
 
 /* Metadata callback */
@@ -496,11 +452,10 @@ static int on_metadata_property_daemon(void *data, uint32_t subject, const char 
 
     /* emit new default's current state */
     for (int i = 0; i < d->n_sinks; i++) {
-        if (d->sinks[i].id == 0)
+        if (d->sinks[i].base.id == 0)
             continue;
         if (strcmp(d->sinks[i].name, new_name) == 0) {
-            push_sink_event(d->sinks[i].name, d->sinks[i].nick, d->sinks[i].level,
-                            d->sinks[i].muted, true);
+            push_sink_event(&d->sinks[i], true);
             break;
         }
     }
@@ -517,23 +472,23 @@ static const struct pw_metadata_events metadata_events_daemon = {
 /* Registry callbacks */
 
 static void pw_subscribe_sink(DaemonSink *sink) {
-    if (sink->subscribed || !sink->node)
+    if (sink->base.subscribed || !sink->base.node)
         return;
     uint32_t ids[] = {SPA_PARAM_Props};
-    pw_node_subscribe_params(sink->node, ids, 1);
-    pw_node_enum_params(sink->node, 0, SPA_PARAM_Props, 0, 1, NULL);
+    pw_node_subscribe_params(sink->base.node, ids, 1);
+    pw_node_enum_params(sink->base.node, 0, SPA_PARAM_Props, 0, 1, NULL);
     if (sink->device)
         pw_device_enum_params(sink->device, 0, SPA_PARAM_Route, 0, -1, NULL);
-    sink->subscribed = true;
+    sink->base.subscribed = true;
 }
 
 static void pw_subscribe_stream(DaemonStream *stream) {
-    if (stream->subscribed || !stream->node)
+    if (stream->base.subscribed || !stream->base.node)
         return;
     uint32_t ids[] = {SPA_PARAM_Props};
-    pw_node_subscribe_params(stream->node, ids, 1);
-    pw_node_enum_params(stream->node, 0, SPA_PARAM_Props, 0, 1, NULL);
-    stream->subscribed = true;
+    pw_node_subscribe_params(stream->base.node, ids, 1);
+    pw_node_enum_params(stream->base.node, 0, SPA_PARAM_Props, 0, 1, NULL);
+    stream->base.subscribed = true;
 }
 
 static void on_device_proxy_removed(void *data) {
@@ -572,42 +527,25 @@ static void pw_bind_sink_device(PwDaemon *d, DaemonSink *sink) {
     }
 }
 
-/* Proxy lifecycle events (matching pw-mon.c, pw-top.c pattern) */
+/* Proxy lifecycle events (matching pw-mon.c, pw-top.c pattern).
+ * DaemonNode is the first member of both tracked types. */
 
-static void on_sink_proxy_removed(void *data) {
-    DaemonSink *sink = data;
-    pw_proxy_destroy((struct pw_proxy *)sink->node);
+static void on_node_proxy_removed(void *data) {
+    DaemonNode *obj = data;
+    pw_proxy_destroy((struct pw_proxy *)obj->node);
 }
 
-static void on_sink_proxy_destroy(void *data) {
-    DaemonSink *sink = data;
-    spa_hook_remove(&sink->proxy_listener);
-    spa_hook_remove(&sink->node_listener);
-    sink->node = NULL;
+static void on_node_proxy_destroy(void *data) {
+    DaemonNode *obj = data;
+    spa_hook_remove(&obj->proxy_listener);
+    spa_hook_remove(&obj->node_listener);
+    obj->node = NULL;
 }
 
-static const struct pw_proxy_events sink_proxy_events = {
+static const struct pw_proxy_events node_proxy_events = {
     PW_VERSION_PROXY_EVENTS,
-    .removed = on_sink_proxy_removed,
-    .destroy = on_sink_proxy_destroy,
-};
-
-static void on_stream_proxy_removed(void *data) {
-    DaemonStream *stream = data;
-    pw_proxy_destroy((struct pw_proxy *)stream->node);
-}
-
-static void on_stream_proxy_destroy(void *data) {
-    DaemonStream *stream = data;
-    spa_hook_remove(&stream->proxy_listener);
-    spa_hook_remove(&stream->node_listener);
-    stream->node = NULL;
-}
-
-static const struct pw_proxy_events stream_proxy_events = {
-    PW_VERSION_PROXY_EVENTS,
-    .removed = on_stream_proxy_removed,
-    .destroy = on_stream_proxy_destroy,
+    .removed = on_node_proxy_removed,
+    .destroy = on_node_proxy_destroy,
 };
 
 static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, const char *type,
@@ -661,7 +599,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         if (strcmp(media_class, "Stream/Output/Audio") == 0) {
             int idx = -1;
             for (int i = 0; i < MAX_STREAMS; i++) {
-                if (d->streams[i].id == 0) {
+                if (d->streams[i].base.id == 0) {
                     idx = i;
                     break;
                 }
@@ -673,7 +611,8 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
             if (idx >= d->n_streams)
                 d->n_streams = idx + 1;
             memset(stream, 0, sizeof(*stream));
-            stream->id = id;
+            stream->base.id = id;
+            stream->base.emit = stream_emit;
 
             const char *client_str = spa_dict_lookup(props, PW_KEY_CLIENT_ID);
             stream->client_id = client_str ? (uint32_t)strtoul(client_str, NULL, 10) : 0;
@@ -686,17 +625,17 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
 
             pw_update_stream_metadata(d, stream, props);
 
-            stream->node =
+            stream->base.node =
                 pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
-            if (stream->node) {
-                pw_node_add_listener(stream->node, &stream->node_listener,
+            if (stream->base.node) {
+                pw_node_add_listener(stream->base.node, &stream->base.node_listener,
                                      &stream_node_events_daemon, stream);
-                pw_proxy_add_listener((struct pw_proxy *)stream->node, &stream->proxy_listener,
-                                      &stream_proxy_events, stream);
+                pw_proxy_add_listener((struct pw_proxy *)stream->base.node,
+                                      &stream->base.proxy_listener, &node_proxy_events, stream);
             }
 
             pw_subscribe_stream(stream);
-            push_stream_event(stream->name, "added");
+            push_stream_event(stream, "added");
             notify_main_thread(d->wakeup_fd);
             return;
         }
@@ -705,7 +644,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
             return;
         int idx = -1;
         for (int i = 0; i < MAX_SINKS; i++) {
-            if (d->sinks[i].id == 0) {
+            if (d->sinks[i].base.id == 0) {
                 idx = i;
                 break;
             }
@@ -717,7 +656,8 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         if (idx >= d->n_sinks)
             d->n_sinks = idx + 1;
         memset(sink, 0, sizeof(*sink));
-        sink->id = id;
+        sink->base.id = id;
+        sink->base.emit = sink_emit;
         sink->route_index = -1;
         sink->card_device = -1;
 
@@ -731,11 +671,13 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
                 snprintf(sink->nick, sizeof(sink->nick), "%s", n);
         }
 
-        sink->node = pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
-        if (sink->node) {
-            pw_node_add_listener(sink->node, &sink->node_listener, &node_events_daemon, sink);
-            pw_proxy_add_listener((struct pw_proxy *)sink->node, &sink->proxy_listener,
-                                  &sink_proxy_events, sink);
+        sink->base.node =
+            pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+        if (sink->base.node) {
+            pw_node_add_listener(sink->base.node, &sink->base.node_listener, &node_events_daemon,
+                                 sink);
+            pw_proxy_add_listener((struct pw_proxy *)sink->base.node, &sink->base.proxy_listener,
+                                  &node_proxy_events, sink);
         }
 
         pw_bind_sink_device(d, sink);
@@ -758,7 +700,7 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
     PwDaemon *d = data;
 
     for (int i = 0; i < d->n_sinks; i++) {
-        if (d->sinks[i].id == id) {
+        if (d->sinks[i].base.id == id) {
             cJSON *root = cJSON_CreateObject();
             cJSON_AddStringToObject(root, "type", "sink");
             cJSON_AddStringToObject(root, "name", d->sinks[i].name);
@@ -770,22 +712,22 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
 
             /* destroying here runs the proxy destroy callbacks now, so the
              * slot cannot be reused while its hooks are still live */
-            if (d->sinks[i].node)
-                pw_proxy_destroy((struct pw_proxy *)d->sinks[i].node);
+            if (d->sinks[i].base.node)
+                pw_proxy_destroy((struct pw_proxy *)d->sinks[i].base.node);
             if (d->sinks[i].device)
                 pw_proxy_destroy((struct pw_proxy *)d->sinks[i].device);
-            d->sinks[i].id = 0;
+            d->sinks[i].base.id = 0;
             break;
         }
     }
 
     for (int i = 0; i < d->n_streams; i++) {
-        if (d->streams[i].id == id) {
-            d->streams[i].id = 0;
-            push_stream_event(d->streams[i].name, "removed");
+        if (d->streams[i].base.id == id) {
+            push_stream_event(&d->streams[i], "removed");
+            d->streams[i].base.id = 0;
             notify_main_thread(d->wakeup_fd);
-            if (d->streams[i].node)
-                pw_proxy_destroy((struct pw_proxy *)d->streams[i].node);
+            if (d->streams[i].base.node)
+                pw_proxy_destroy((struct pw_proxy *)d->streams[i].base.node);
             break;
         }
     }
@@ -1223,15 +1165,14 @@ static void clients_epoll_update(int epfd, SockClient *clients, int n_clients) {
 /* Serialize root, queue it as one line and free it. Returns false when the
  * client is gone. */
 static bool queue_client_json(SockClient *client, cJSON *root) {
-    char *str = cJSON_PrintUnformatted(root);
+    char *line = json_line(root);
     cJSON_Delete(root);
-    if (!str)
+    if (!line)
         return true;
 
-    char line[EVENT_JSON_SIZE];
-    snprintf(line, sizeof(line), "%s\n", str);
-    cJSON_free(str);
-    return sock_client_queue(client, line) >= 0;
+    bool ok = sock_client_queue(client, line) >= 0;
+    free(line);
+    return ok;
 }
 
 static void bus_epoll_update(int epfd, int fd, sd_bus *bus) {
@@ -1290,6 +1231,9 @@ int daemon_run(void) {
     int sigfd = -1;
     int server_fd = -1;
     int epfd = -1;
+    SockClient clients[MAX_CLIENTS];
+    int n_clients = 0;
+    int ret = -1;
 
     BusDaemon bus = {0};
     bus.wakeup_fd = wakeup[1];
@@ -1315,6 +1259,11 @@ int daemon_run(void) {
     }
 
     pw.registry = pw_core_get_registry(pw.core, PW_VERSION_REGISTRY, 0);
+    if (!pw.registry) {
+        pw_thread_loop_unlock(pw.loop);
+        log_err("pw_core_get_registry failed");
+        goto err;
+    }
     pw_registry_add_listener(pw.registry, &pw.registry_listener, &registry_events_daemon, &pw);
     pw_thread_loop_unlock(pw.loop);
 
@@ -1359,9 +1308,6 @@ int daemon_run(void) {
     server_fd = sock_server_init();
     if (server_fd < 0)
         goto err;
-
-    SockClient clients[MAX_CLIENTS];
-    int n_clients = 0;
 
     /* epoll */
     epfd = epoll_create1(0);
@@ -1424,9 +1370,11 @@ int daemon_run(void) {
                 char buf[64];
                 ssize_t nr = read(wakeup[0], buf, sizeof(buf));
                 (void)nr;
-                char json[EVENT_JSON_SIZE];
-                while (eq_pop(json, sizeof(json)))
+                char *json;
+                while ((json = eq_pop())) {
                     sock_broadcast(clients, &n_clients, json);
+                    free(json);
+                }
                 clients_epoll_update(epfd, clients, n_clients);
                 bus_flush_pending_fetches(&bus);
 
@@ -1462,34 +1410,17 @@ int daemon_run(void) {
                 bool alive = true;
                 pw_thread_loop_lock(pw.loop);
                 for (int j = 0; j < pw.n_sinks && alive; j++) {
-                    if (pw.sinks[j].id == 0)
+                    if (pw.sinks[j].base.id == 0)
                         continue;
                     DaemonSink *sk = &pw.sinks[j];
                     bool is_def = strcmp(sk->name, pw.default_name) == 0;
-                    cJSON *root = cJSON_CreateObject();
-                    cJSON_AddStringToObject(root, "type", "sink");
-                    cJSON_AddStringToObject(root, "name", sk->name);
-                    if (sk->nick[0])
-                        cJSON_AddStringToObject(root, "nick", sk->nick);
-                    cJSON_AddNumberToObject(root, "level", (double)sk->level);
-                    cJSON_AddBoolToObject(root, "muted", sk->muted);
-                    cJSON_AddStringToObject(root, "icon", volume_icon(sk->level, sk->muted));
-                    cJSON_AddBoolToObject(root, "default", is_def);
-                    alive = queue_client_json(&clients[ci], root);
+                    alive = queue_client_json(&clients[ci], sink_to_json(sk, is_def));
                 }
                 for (int j = 0; j < pw.n_streams && alive; j++) {
-                    if (pw.streams[j].id == 0)
+                    if (pw.streams[j].base.id == 0)
                         continue;
-                    DaemonStream *st = &pw.streams[j];
-                    cJSON *root = cJSON_CreateObject();
-                    cJSON_AddStringToObject(root, "type", "stream");
-                    cJSON_AddStringToObject(root, "name", st->name);
-                    cJSON_AddStringToObject(root, "event", "added");
-                    if (st->title[0])
-                        cJSON_AddStringToObject(root, "title", st->title);
-                    if (st->artist[0])
-                        cJSON_AddStringToObject(root, "artist", st->artist);
-                    alive = queue_client_json(&clients[ci], root);
+                    alive =
+                        queue_client_json(&clients[ci], stream_to_json(&pw.streams[j], "added"));
                 }
                 pw_thread_loop_unlock(pw.loop);
 
@@ -1539,61 +1470,28 @@ int daemon_run(void) {
     }
 
     log_info("daemon stopping");
-
-    for (int i = 0; i < n_clients; i++)
-        sock_client_close(&clients[i]);
-    close(sigfd);
-    close(server_fd);
-    close(epfd);
-    close(wakeup[0]);
-    close(wakeup[1]);
-
-    pthread_mutex_lock(&g_bus_lock);
-    g_bus = NULL;
-    pthread_mutex_unlock(&g_bus_lock);
-
-    sd_bus_slot_unref(bus.props_slot);
-    sd_bus_slot_unref(bus.name_slot);
-    sd_bus_slot_unref(bus.switch_slot);
-    sd_bus_unref(bus.bus);
-
-    pw_thread_loop_stop(pw.loop);
-    pw_thread_loop_lock(pw.loop);
-    for (int i = 0; i < pw.n_sinks; i++) {
-        if (pw.sinks[i].node)
-            pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].node);
-        if (pw.sinks[i].device)
-            pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].device);
-    }
-    for (int i = 0; i < pw.n_streams; i++) {
-        if (pw.streams[i].node)
-            pw_proxy_destroy((struct pw_proxy *)pw.streams[i].node);
-    }
-    if (pw.metadata) {
-        spa_hook_remove(&pw.metadata_listener);
-        pw_proxy_destroy((struct pw_proxy *)pw.metadata);
-    }
-    spa_hook_remove(&pw.registry_listener);
-    pw_proxy_destroy((struct pw_proxy *)pw.registry);
-    pw_core_disconnect(pw.core);
-    pw_thread_loop_unlock(pw.loop);
-    pw_context_destroy(pw.ctx);
-    pw_thread_loop_destroy(pw.loop);
-    pw_deinit();
-
-    return 0;
+    ret = 0;
+    goto cleanup;
 
 err:
-    /* Clean up on init failure - all close/cleanup are safe with -1/NULL */
-    close(sigfd);
-    close(epfd);
-    close(server_fd);
+    ret = -1;
+
+cleanup:
+    for (int i = 0; i < n_clients; i++)
+        sock_client_close(&clients[i]);
+    if (sigfd >= 0)
+        close(sigfd);
+    if (server_fd >= 0)
+        close(server_fd);
+    if (epfd >= 0)
+        close(epfd);
     close(wakeup[0]);
     close(wakeup[1]);
 
     pthread_mutex_lock(&g_bus_lock);
     g_bus = NULL;
     pthread_mutex_unlock(&g_bus_lock);
+
     sd_bus_slot_unref(bus.props_slot);
     sd_bus_slot_unref(bus.name_slot);
     sd_bus_slot_unref(bus.switch_slot);
@@ -1604,14 +1502,14 @@ err:
         pw_thread_loop_lock(pw.loop);
         if (pw.core) {
             for (int i = 0; i < pw.n_sinks; i++) {
-                if (pw.sinks[i].node)
-                    pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].node);
+                if (pw.sinks[i].base.node)
+                    pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].base.node);
                 if (pw.sinks[i].device)
                     pw_proxy_destroy((struct pw_proxy *)pw.sinks[i].device);
             }
             for (int i = 0; i < pw.n_streams; i++) {
-                if (pw.streams[i].node)
-                    pw_proxy_destroy((struct pw_proxy *)pw.streams[i].node);
+                if (pw.streams[i].base.node)
+                    pw_proxy_destroy((struct pw_proxy *)pw.streams[i].base.node);
             }
             if (pw.metadata) {
                 spa_hook_remove(&pw.metadata_listener);
@@ -1630,5 +1528,5 @@ err:
     }
     pw_deinit();
 
-    return -1;
+    return ret;
 }

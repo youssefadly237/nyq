@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -75,16 +76,29 @@ int parse_name_json(const char *json, char *buf, int len) {
     return 0;
 }
 
-void emit_json(int fd, cJSON *root) {
+char *json_line(cJSON *root) {
     char *str = cJSON_PrintUnformatted(root);
     if (!str)
+        return NULL;
+
+    size_t len = strlen(str);
+    char *line = malloc(len + 2);
+    if (line) {
+        memcpy(line, str, len);
+        line[len] = '\n';
+        line[len + 1] = '\0';
+    }
+    cJSON_free(str);
+    return line;
+}
+
+void emit_json(int fd, cJSON *root) {
+    char *line = json_line(root);
+    if (!line)
         return;
 
-    int n = strlen(str);
-    write_all(fd, str, n);
-    write_all(fd, "\n", 1);
-
-    cJSON_free(str);
+    write_all(fd, line, strlen(line));
+    free(line);
 }
 
 void emit_sink(int fd, float level, bool muted) {

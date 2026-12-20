@@ -46,6 +46,10 @@ const char *volume_icon(float level, bool muted);
 /* Parse {"name":"..."} -> writes into buf (max len), returns 0 on success */
 int parse_name_json(const char *json, char *buf, int len);
 
+/* Serialize a cJSON object as one newline-terminated line (malloc'd), or
+ * NULL on failure. The caller keeps ownership of root. */
+char *json_line(cJSON *root);
+
 /* Emit a JSON object to fd as one line; frees nothing, caller owns root. */
 void emit_json(int fd, cJSON *root);
 

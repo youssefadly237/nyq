@@ -44,20 +44,22 @@ static int make_path(char *buf, size_t size, const char *name) {
     return 0;
 }
 
+static const char *cached_path(char *path, size_t size, int *state, const char *name) {
+    if (*state == 0)
+        *state = make_path(path, size, name) == 0 ? 1 : -1;
+    return *state > 0 ? path : NULL;
+}
+
 static const char *sock_path(void) {
     static char path[108];
-    static int state = 0; /* 0 = not built, 1 = ok, -1 = failed */
-    if (state == 0)
-        state = make_path(path, sizeof(path), "nyq.sock") == 0 ? 1 : -1;
-    return state > 0 ? path : NULL;
+    static int state; /* 0 = not built, 1 = ok, -1 = failed */
+    return cached_path(path, sizeof(path), &state, "nyq.sock");
 }
 
 static const char *lock_path(void) {
     static char path[4096];
-    static int state = 0;
-    if (state == 0)
-        state = make_path(path, sizeof(path), "nyq.lock") == 0 ? 1 : -1;
-    return state > 0 ? path : NULL;
+    static int state;
+    return cached_path(path, sizeof(path), &state, "nyq.lock");
 }
 
 static void lock_release(void) {

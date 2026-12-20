@@ -21,6 +21,51 @@
 
 #define MAX_SINKS 32
 
+/* Shared SPA pod parsing */
+
+int pw_parse_route(const struct spa_pod *param, uint32_t *index, uint32_t *device,
+                   uint32_t *direction) {
+    if (!param)
+        return -1;
+
+    uint32_t idx = UINT32_MAX, dev = UINT32_MAX, dir = UINT32_MAX;
+    spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamRoute, NULL, SPA_PARAM_ROUTE_index,
+                         SPA_POD_OPT_Int(&idx), SPA_PARAM_ROUTE_device, SPA_POD_OPT_Int(&dev),
+                         SPA_PARAM_ROUTE_direction, SPA_POD_OPT_Id(&dir));
+    if (idx == UINT32_MAX || dev == UINT32_MAX)
+        return -1;
+
+    *index = idx;
+    *device = dev;
+    *direction = dir;
+    return 0;
+}
+
+int pw_parse_volumes(const struct spa_pod *param, const float **vols, uint32_t *n_channels,
+                     bool *muted) {
+    if (!param)
+        return -1;
+
+    uint32_t n_vals = 0, val_size = 0, val_type = 0;
+    const void *arr_body = NULL;
+    bool m = muted ? *muted : false;
+
+    spa_pod_parse_object(param, SPA_TYPE_OBJECT_Props, NULL, SPA_PROP_channelVolumes,
+                         SPA_POD_OPT_Array(&val_size, &val_type, &n_vals, &arr_body), SPA_PROP_mute,
+                         SPA_POD_OPT_Bool(&m));
+
+    if (muted)
+        *muted = m;
+    if (!arr_body || val_type != SPA_TYPE_Float || n_vals == 0)
+        return -1;
+
+    if (vols)
+        *vols = arr_body;
+    if (n_channels)
+        *n_channels = n_vals;
+    return 0;
+}
+
 typedef struct {
     uint32_t id;
     uint32_t device_id;
@@ -196,14 +241,9 @@ static void on_device_param(void *data, int seq, uint32_t id, uint32_t index, ui
     if (id != SPA_PARAM_Route || !param)
         return;
 
-    uint32_t route_idx = UINT32_MAX, route_device = UINT32_MAX, direction = UINT32_MAX;
-    spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamRoute, NULL, SPA_PARAM_ROUTE_index,
-                         SPA_POD_OPT_Int(&route_idx), SPA_PARAM_ROUTE_device,
-                         SPA_POD_OPT_Int(&route_device), SPA_PARAM_ROUTE_direction,
-                         SPA_POD_OPT_Id(&direction));
-
-    if (direction == (uint32_t)SPA_DIRECTION_OUTPUT && route_idx != UINT32_MAX &&
-        route_device != UINT32_MAX) {
+    uint32_t route_idx = 0, route_device = 0, direction = UINT32_MAX;
+    if (pw_parse_route(param, &route_idx, &route_device, &direction) == 0 &&
+        direction == (uint32_t)SPA_DIRECTION_OUTPUT) {
         s->route_index = (int)route_idx;
         s->card_device = (int)route_device;
     }
@@ -225,21 +265,16 @@ static void on_node_param(void *data, int seq, uint32_t id, uint32_t index, uint
     if (id != SPA_PARAM_Props || s->phase == PHASE_DONE || s->phase == PHASE_WAIT_CONFIRM)
         return;
 
-    uint32_t n_vals = 0, val_size = 0, val_type = 0;
-    const void *arr_body = NULL;
+    const float *vols = NULL;
+    uint32_t n_channels = 0;
     bool muted = false;
 
-    spa_pod_parse_object(param, SPA_TYPE_OBJECT_Props, NULL, SPA_PROP_channelVolumes,
-                         SPA_POD_OPT_Array(&val_size, &val_type, &n_vals, &arr_body), SPA_PROP_mute,
-                         SPA_POD_OPT_Bool(&muted));
-
-    if (!arr_body || val_type != SPA_TYPE_Float || n_vals == 0)
+    if (pw_parse_volumes(param, &vols, &n_channels, &muted) < 0)
         return;
 
-    float *vols = (float *)arr_body;
     s->level = linear_to_perceptual(vols[0]);
     s->muted = muted;
-    s->n_channels = n_vals;
+    s->n_channels = n_channels;
 
     if (s->phase == PHASE_WAIT_PARAMS_SINK) {
         /* At most once per sink; the done event is the fallback. */
