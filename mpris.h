@@ -18,6 +18,13 @@ int mpris_oneshot_track_next(const char *name);
 int mpris_oneshot_track_prev(const char *name);
 int mpris_oneshot_vol_up(const char *name);
 int mpris_oneshot_vol_down(const char *name);
+int mpris_oneshot_play(const char *name);
+int mpris_oneshot_pause(const char *name);
+int mpris_oneshot_stop(const char *name);
+int mpris_oneshot_position(const char *name);
+int mpris_oneshot_seek(const char *offset, const char *name);
+int mpris_oneshot_seek_abs(const char *position, const char *name);
+int mpris_oneshot_volume(const char *level, const char *name);
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
 
@@ -34,6 +41,7 @@ typedef struct {
     char artist[256];
     char status[32];
     double volume;
+    char trackid[256];
     bool has_stream_muted;
     bool stream_muted;
     bool needs_fetch;

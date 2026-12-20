@@ -27,6 +27,13 @@ static void usage(void) {
                     "player commands (NAME is optional partial match):\n"
                     "  player-status      [NAME]\n"
                     "  player-play-pause  [NAME]\n"
+                    "  player-play        [NAME]\n"
+                    "  player-pause       [NAME]\n"
+                    "  player-stop        [NAME]\n"
+                    "  player-position    [NAME]\n"
+                    "  player-seek        OFFSET [NAME]\n"
+                    "  player-seek-abs    POSITION [NAME]\n"
+                    "  player-volume      [LEVEL|+/-DELTA] [NAME]\n"
                     "  player-vol-up      [NAME]\n"
                     "  player-vol-down    [NAME]\n"
                     "  player-track-next  [NAME]\n"
@@ -94,10 +101,24 @@ int main(int argc, char *argv[]) {
         return mpris_oneshot_status(name);
     if (strcmp(cmd, "player-play-pause") == 0)
         return mpris_oneshot_play_pause(name);
+    if (strcmp(cmd, "player-play") == 0)
+        return mpris_oneshot_play(name);
+    if (strcmp(cmd, "player-pause") == 0)
+        return mpris_oneshot_pause(name);
+    if (strcmp(cmd, "player-stop") == 0)
+        return mpris_oneshot_stop(name);
     if (strcmp(cmd, "player-vol-up") == 0)
         return mpris_oneshot_vol_up(name);
     if (strcmp(cmd, "player-vol-down") == 0)
         return mpris_oneshot_vol_down(name);
+    if (strcmp(cmd, "player-volume") == 0)
+        return mpris_oneshot_volume(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    if (strcmp(cmd, "player-position") == 0)
+        return mpris_oneshot_position(name);
+    if (strcmp(cmd, "player-seek") == 0)
+        return mpris_oneshot_seek(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    if (strcmp(cmd, "player-seek-abs") == 0)
+        return mpris_oneshot_seek_abs(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
     if (strcmp(cmd, "player-track-next") == 0)
         return mpris_oneshot_track_next(name);
     if (strcmp(cmd, "player-track-prev") == 0)

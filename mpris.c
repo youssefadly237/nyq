@@ -195,6 +195,7 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
     /* clear fields the fetch may not fill, so old values do not survive */
     p->title[0] = '\0';
     p->artist[0] = '\0';
+    p->trackid[0] = '\0';
     snprintf(p->status, sizeof(p->status), "%s", "Stopped");
 
     r = sd_bus_call_method(bus, p->busname, MPRIS_PATH, MPRIS_PROPS_IF, "GetAll", &err, &reply, "s",
@@ -266,6 +267,21 @@ out:
                 }
                 sd_bus_message_exit_container(reply);
             }
+        } else if (strcmp(mkey, "mpris:trackid") == 0) {
+            /* the spec says object path, but some players send a string */
+            const char *contents = NULL;
+            char type = 0;
+            const char *trackid = NULL;
+            if (sd_bus_message_peek_type(reply, &type, &contents) >= 0 && type == 'v') {
+                if (contents && strcmp(contents, "o") == 0)
+                    sd_bus_message_read(reply, "v", "o", &trackid);
+                else if (contents && strcmp(contents, "s") == 0)
+                    sd_bus_message_read(reply, "v", "s", &trackid);
+                else
+                    sd_bus_message_skip(reply, "v");
+            }
+            if (trackid)
+                snprintf(p->trackid, sizeof(p->trackid), "%s", trackid);
         } else {
             sd_bus_message_skip(reply, "v");
         }
@@ -328,10 +344,17 @@ static void emit_state(sd_bus *bus, const char *busname, const char *shortname) 
 typedef enum {
     MPRIS_CMD_STATUS,
     MPRIS_CMD_PLAY_PAUSE,
+    MPRIS_CMD_PLAY,
+    MPRIS_CMD_PAUSE,
+    MPRIS_CMD_STOP,
     MPRIS_CMD_TRACK_NEXT,
     MPRIS_CMD_TRACK_PREV,
+    MPRIS_CMD_POSITION,
+    MPRIS_CMD_SEEK,
+    MPRIS_CMD_SEEK_ABS,
     MPRIS_CMD_VOL_UP,
     MPRIS_CMD_VOL_DOWN,
+    MPRIS_CMD_VOLUME,
     MPRIS_CMD_CYCLE_NEXT,
     MPRIS_CMD_CYCLE_PREV,
 } MprisCmd;
@@ -342,7 +365,13 @@ static const char *short_name(const char *busname) {
     return buf;
 }
 
-static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
+static void player_call(sd_bus *bus, const char *busname, const char *method) {
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, method, &err, NULL, NULL);
+    sd_bus_error_free(&err);
+}
+
+static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
     sd_bus *bus = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     char busname[128] = {0};
@@ -445,39 +474,88 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
 
     const char *pname = short_name(busname);
 
+    if (cmd == MPRIS_CMD_POSITION) {
+        sd_bus_message *preply = NULL;
+        int64_t pos_us = 0;
+        r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &preply, "ss",
+                               MPRIS_PLAYER_IF, "Position");
+        sd_bus_error_free(&err);
+        if (r >= 0) {
+            sd_bus_message_read(preply, "v", "x", &pos_us);
+            sd_bus_message_unref(preply);
+            cJSON *root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "type", "position");
+            cJSON_AddStringToObject(root, "name", pname);
+            cJSON_AddNumberToObject(root, "position", (double)pos_us / 1000000.0);
+            emit_json(STDOUT_FILENO, root);
+            cJSON_Delete(root);
+        }
+        sd_bus_unref(bus);
+        return 0;
+    }
+
     switch (cmd) {
     case MPRIS_CMD_PLAY_PAUSE:
-        sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "PlayPause", &err, NULL,
-                           NULL);
-        sd_bus_error_free(&err);
+        player_call(bus, busname, "PlayPause");
+        break;
+    case MPRIS_CMD_PLAY:
+        player_call(bus, busname, "Play");
+        break;
+    case MPRIS_CMD_PAUSE:
+        player_call(bus, busname, "Pause");
+        break;
+    case MPRIS_CMD_STOP:
+        player_call(bus, busname, "Stop");
         break;
     case MPRIS_CMD_TRACK_NEXT:
-        sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Next", &err, NULL, NULL);
-        sd_bus_error_free(&err);
+        player_call(bus, busname, "Next");
         break;
     case MPRIS_CMD_TRACK_PREV:
-        sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Previous", &err, NULL, NULL);
-        sd_bus_error_free(&err);
+        player_call(bus, busname, "Previous");
         break;
+    case MPRIS_CMD_SEEK:
+        if (arg) {
+            sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Seek", &err, NULL, "x",
+                               (int64_t)(strtod(arg, NULL) * 1000000.0));
+            sd_bus_error_free(&err);
+        }
+        break;
+    case MPRIS_CMD_SEEK_ABS: {
+        MprisPlayer target = {0};
+        snprintf(target.busname, sizeof(target.busname), "%s", busname);
+        if (arg && mpris_fetch_player_state(bus, &target) == 0 && target.trackid[0]) {
+            sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "SetPosition", &err, NULL,
+                               "ox", target.trackid, (int64_t)(strtod(arg, NULL) * 1000000.0));
+            sd_bus_error_free(&err);
+        }
+        break;
+    }
     case MPRIS_CMD_VOL_UP:
-    case MPRIS_CMD_VOL_DOWN: {
+    case MPRIS_CMD_VOL_DOWN:
+    case MPRIS_CMD_VOLUME: {
+        const char *level = arg ? arg
+                                : (cmd == MPRIS_CMD_VOL_UP     ? "+0.05"
+                                   : cmd == MPRIS_CMD_VOL_DOWN ? "-0.05"
+                                                               : NULL);
         sd_bus_message *vreply = NULL;
         r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &vreply, "ss",
                                MPRIS_PLAYER_IF, "Volume");
         sd_bus_error_free(&err);
-        if (r >= 0) {
+        if (r >= 0 && level) {
             double vol = 0.0;
             sd_bus_message_read(vreply, "v", "d", &vol);
-            sd_bus_message_unref(vreply);
-            vol += (cmd == MPRIS_CMD_VOL_UP) ? 0.05 : -0.05;
-            if (vol > 1.0)
-                vol = 1.0;
-            if (vol < 0.0)
-                vol = 0.0;
+            bool relative = level[0] == '+' || level[0] == '-';
+            double target = relative ? vol + strtod(level, NULL) : strtod(level, NULL);
+            if (target > 1.0)
+                target = 1.0;
+            if (target < 0.0)
+                target = 0.0;
             sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Volume", &err, "d",
-                                vol);
+                                target);
             sd_bus_error_free(&err);
         }
+        if (vreply)
+            sd_bus_message_unref(vreply);
         break;
     }
     case MPRIS_CMD_STATUS:
@@ -497,26 +575,57 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
 /* Public API */
 
 int mpris_oneshot_status(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_STATUS);
+    return mpris_oneshot_run(name, MPRIS_CMD_STATUS, NULL);
 }
 int mpris_oneshot_play_pause(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_PLAY_PAUSE);
+    return mpris_oneshot_run(name, MPRIS_CMD_PLAY_PAUSE, NULL);
+}
+int mpris_oneshot_play(const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_PLAY, NULL);
+}
+int mpris_oneshot_pause(const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_PAUSE, NULL);
+}
+int mpris_oneshot_stop(const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_STOP, NULL);
 }
 int mpris_oneshot_track_next(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_TRACK_NEXT);
+    return mpris_oneshot_run(name, MPRIS_CMD_TRACK_NEXT, NULL);
 }
 int mpris_oneshot_track_prev(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_TRACK_PREV);
+    return mpris_oneshot_run(name, MPRIS_CMD_TRACK_PREV, NULL);
+}
+int mpris_oneshot_position(const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_POSITION, NULL);
+}
+int mpris_oneshot_seek(const char *offset, const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_SEEK, offset);
+}
+int mpris_oneshot_seek_abs(const char *position, const char *name) {
+    return mpris_oneshot_run(name, MPRIS_CMD_SEEK_ABS, position);
 }
 int mpris_oneshot_vol_up(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_VOL_UP);
+    return mpris_oneshot_run(name, MPRIS_CMD_VOL_UP, NULL);
 }
 int mpris_oneshot_vol_down(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_VOL_DOWN);
+    return mpris_oneshot_run(name, MPRIS_CMD_VOL_DOWN, NULL);
+}
+int mpris_oneshot_volume(const char *level, const char *name) {
+    if (level) {
+        char *end = NULL;
+        strtod(level, &end);
+        if (!end || *end != '\0') {
+            /* not a number: the argument was a player name */
+            if (!name)
+                name = level;
+            level = NULL;
+        }
+    }
+    return mpris_oneshot_run(name, MPRIS_CMD_VOLUME, level);
 }
 int mpris_oneshot_cycle_next(void) {
-    return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_NEXT);
+    return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_NEXT, NULL);
 }
 int mpris_oneshot_cycle_prev(void) {
-    return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_PREV);
+    return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_PREV, NULL);
 }

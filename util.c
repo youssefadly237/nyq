@@ -69,7 +69,7 @@ int parse_name_json(const char *json, char *buf, int len) {
     return 0;
 }
 
-static void emit_json(int fd, cJSON *root) {
+void emit_json(int fd, cJSON *root) {
     char *str = cJSON_PrintUnformatted(root);
     if (!str)
         return;

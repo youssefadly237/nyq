@@ -46,6 +46,9 @@ const char *volume_icon(float level, bool muted);
 /* Parse {"name":"..."} -> writes into buf (max len), returns 0 on success */
 int parse_name_json(const char *json, char *buf, int len);
 
+/* Emit a JSON object to fd as one line; frees nothing, caller owns root. */
+void emit_json(int fd, cJSON *root);
+
 /* Emit sink event JSON to fd */
 void emit_sink(int fd, float level, bool muted);
 
