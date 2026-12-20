@@ -542,6 +542,8 @@ static void on_device_proxy_destroy(void *data) {
     spa_hook_remove(&sink->device_proxy_listener);
     spa_hook_remove(&sink->device_listener);
     sink->device = NULL;
+    sink->route_index = -1;
+    sink->card_device = -1;
 }
 
 static const struct pw_proxy_events device_proxy_events = {
@@ -761,6 +763,13 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
             cJSON_AddStringToObject(root, "event", "removed");
             eq_push_json(root);
             notify_main_thread(d->wakeup_fd);
+
+            /* destroying here runs the proxy destroy callbacks now, so the
+             * slot cannot be reused while its hooks are still live */
+            if (d->sinks[i].node)
+                pw_proxy_destroy((struct pw_proxy *)d->sinks[i].node);
+            if (d->sinks[i].device)
+                pw_proxy_destroy((struct pw_proxy *)d->sinks[i].device);
             d->sinks[i].id = 0;
             break;
         }
@@ -771,8 +780,16 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
             d->streams[i].id = 0;
             push_stream_event(d->streams[i].name, "removed");
             notify_main_thread(d->wakeup_fd);
+            if (d->streams[i].node)
+                pw_proxy_destroy((struct pw_proxy *)d->streams[i].node);
             break;
         }
+    }
+
+    if (d->metadata && pw_proxy_get_id((struct pw_proxy *)d->metadata) == id) {
+        spa_hook_remove(&d->metadata_listener);
+        pw_proxy_destroy((struct pw_proxy *)d->metadata);
+        d->metadata = NULL;
     }
 
     for (int i = 0; i < d->n_pw_clients; i++) {
