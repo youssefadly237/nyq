@@ -319,6 +319,8 @@ int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p) {
     p->title[0] = '\0';
     p->artist[0] = '\0';
     p->trackid[0] = '\0';
+    p->art_url[0] = '\0';
+    p->length_us = 0;
     p->loop_status[0] = '\0';
     p->rate = 1.0;
     p->shuffle = false;
@@ -403,6 +405,14 @@ out:
     if (cJSON_IsString(item) && item->valuestring)
         s_copy(p->trackid, sizeof(p->trackid), item->valuestring);
 
+    item = cJSON_GetObjectItemCaseSensitive(meta, "mpris:artUrl");
+    if (cJSON_IsString(item) && item->valuestring)
+        s_copy(p->art_url, sizeof(p->art_url), item->valuestring);
+
+    item = cJSON_GetObjectItemCaseSensitive(meta, "mpris:length");
+    if (cJSON_IsNumber(item))
+        p->length_us = (int64_t)item->valuedouble;
+
     cJSON_Delete(meta);
     return 0;
 }
@@ -446,6 +456,12 @@ void mpris_player_add_json(cJSON *root, const MprisPlayer *p) {
     cJSON_AddStringToObject(root, "artist", p->artist);
     cJSON_AddStringToObject(root, "status", p->status[0] ? p->status : "Stopped");
     cJSON_AddNumberToObject(root, "volume", p->volume);
+    if (p->art_url[0])
+        cJSON_AddStringToObject(root, "artUrl", p->art_url);
+    if (p->length_us > 0)
+        cJSON_AddNumberToObject(root, "length", (double)p->length_us / 1000000.0);
+    if (p->position > 0)
+        cJSON_AddNumberToObject(root, "position", p->position);
     if (p->has_stream_muted)
         cJSON_AddBoolToObject(root, "muted", p->stream_muted);
     cJSON_AddStringToObject(root, "loop", p->loop_status);

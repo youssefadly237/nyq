@@ -12,7 +12,7 @@ static void usage(void) {
             "usage: nyq <command> [args]\n"
             "\n"
             "  daemon\n"
-            "  listen [--type sink|player] [--player NAME]\n"
+            "  listen [--type sink|player] [--player NAME] [--snapshot]\n"
             "\n"
             "  sink status|vol-up|vol-down|mute|next|prev\n"
             "\n"
@@ -40,6 +40,7 @@ static void usage(void) {
 static int cmd_listen(int argc, char *argv[]) {
     const char *type_filter = NULL;
     const char *player_filter = NULL;
+    bool snapshot = false;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--type") == 0 && i + 1 < argc)
@@ -50,13 +51,15 @@ static int cmd_listen(int argc, char *argv[]) {
             player_filter = argv[++i];
         else if (strncmp(argv[i], "--player=", 9) == 0)
             player_filter = argv[i] + 9;
+        else if (strcmp(argv[i], "--snapshot") == 0)
+            snapshot = true;
     }
 
     int fd = sock_client_connect();
     if (fd < 0)
         return 1;
 
-    sock_client_listen(fd, type_filter, player_filter);
+    sock_client_listen(fd, type_filter, player_filter, snapshot);
     close(fd);
     return 0;
 }

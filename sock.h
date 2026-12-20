@@ -21,6 +21,7 @@ typedef struct {
     int fd;
     size_t len;
     char buf[SOCK_CLIENT_BUF];
+    bool snapshot;
 } SockClient;
 
 /* Create and bind the Unix socket. Returns fd on success, -1 on error.
@@ -47,8 +48,10 @@ bool sock_client_has_pending(const SockClient *client);
 void sock_client_close(SockClient *client);
 
 /* Queue to all clients, dropping any whose connection fails or whose
- * buffer overflows. */
-void sock_broadcast(SockClient *clients, int *n_clients, const char *json);
+ * buffer overflows. Clients that requested snapshots get snapshot_json
+ * when it is not NULL. */
+void sock_broadcast(SockClient *clients, int *n_clients, const char *json,
+                    const char *snapshot_json);
 
 /* ------------------------------------------------------------------ */
 /* Client side (used by nyq listen)                                     */
@@ -58,8 +61,9 @@ void sock_broadcast(SockClient *clients, int *n_clients, const char *json);
 int sock_client_connect(void);
 
 /* Read and print lines from the socket, filtering by type if non-NULL.
- * Blocks until the connection closes. */
-void sock_client_listen(int fd, const char *type_filter, const char *player_filter);
+ * With snapshot set, the daemon's full-state snapshots are requested and
+ * only those are printed. Blocks until the connection closes. */
+void sock_client_listen(int fd, const char *type_filter, const char *player_filter, bool snapshot);
 
 /* Clean up lock file (called on daemon exit) */
 void sock_cleanup(void);

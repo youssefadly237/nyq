@@ -18,6 +18,7 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 
 #include <pipewire/pipewire.h>
 #include <pipewire/device.h>
@@ -36,6 +37,7 @@
 #define MAX_STREAMS 64
 #define MAX_PW_CLIENTS 64
 #define MAX_PLAYERS MPRIS_MAX_PLAYERS
+#define MAX_LINKS 64
 #define MAX_CLIENTS SOCK_MAX_CLIENTS
 #define EVENT_QUEUE_SIZE 64
 
@@ -52,6 +54,7 @@
 
 typedef struct {
     char *json;
+    char type[24];
 } Event;
 
 typedef struct {
@@ -63,11 +66,12 @@ typedef struct {
 static EventQueue eq = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 /* Takes ownership of json. */
-static void eq_push(char *json) {
+static void eq_push(char *json, const char *type) {
     pthread_mutex_lock(&eq.lock);
     int next = (eq.tail + 1) % EVENT_QUEUE_SIZE;
     if (next != eq.head) {
         eq.items[eq.tail].json = json;
+        s_copy(eq.items[eq.tail].type, sizeof(eq.items[eq.tail].type), type ? type : "");
         json = NULL;
         eq.tail = next;
     }
@@ -83,18 +87,18 @@ static void eq_push(char *json) {
     }
 }
 
-/* Returns the oldest event (caller frees) or NULL. */
-static char *eq_pop(void) {
+/* Copies the oldest event out; the caller frees ev->json. */
+static bool eq_pop(Event *ev) {
     pthread_mutex_lock(&eq.lock);
     if (eq.head == eq.tail) {
         pthread_mutex_unlock(&eq.lock);
-        return NULL;
+        return false;
     }
-    char *json = eq.items[eq.head].json;
+    *ev = eq.items[eq.head];
     eq.items[eq.head].json = NULL;
     eq.head = (eq.head + 1) % EVENT_QUEUE_SIZE;
     pthread_mutex_unlock(&eq.lock);
-    return json;
+    return true;
 }
 
 /* JSON helpers using cJSON */
@@ -102,12 +106,15 @@ static char *eq_pop(void) {
 /* Serialize a cJSON object to a newline-terminated string and push
  * it onto the event queue. Frees root. */
 static void eq_push_json(cJSON *root) {
+    cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    char type_name[24] = "";
+    if (cJSON_IsString(type) && type->valuestring)
+        s_copy(type_name, sizeof(type_name), type->valuestring);
+
     char *line = json_line(root);
     cJSON_Delete(root);
-    if (!line)
-        return;
-
-    eq_push(line);
+    if (line)
+        eq_push(line, type_name);
 }
 
 static void push_sink_switch_event(const char *name) {
@@ -185,6 +192,12 @@ typedef struct {
     char artist[256];
 } DaemonStream;
 
+typedef struct {
+    uint32_t id;
+    uint32_t output_node;
+    uint32_t input_node;
+} DaemonLink;
+
 static cJSON *sink_to_json(const DaemonSink *sink, bool is_default) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "sink");
@@ -235,6 +248,9 @@ typedef struct {
 
     DaemonStream streams[MAX_STREAMS];
     int n_streams;
+
+    DaemonLink links[MAX_LINKS];
+    int n_links;
 
     DaemonPwClient clients[MAX_PW_CLIENTS];
     int n_pw_clients;
@@ -566,6 +582,29 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         return;
     }
 
+    if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
+        const char *out_str = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
+        const char *in_str = spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE);
+        if (!out_str || !in_str)
+            return;
+
+        int idx = -1;
+        for (int i = 0; i < MAX_LINKS; i++) {
+            if (d->links[i].id == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0)
+            return;
+        if (idx >= d->n_links)
+            d->n_links = idx + 1;
+        d->links[idx].id = id;
+        d->links[idx].output_node = (uint32_t)strtoul(out_str, NULL, 10);
+        d->links[idx].input_node = (uint32_t)strtoul(in_str, NULL, 10);
+        return;
+    }
+
     if (strcmp(type, PW_TYPE_INTERFACE_Client) == 0) {
         if (d->n_pw_clients >= MAX_PW_CLIENTS)
             return;
@@ -786,6 +825,13 @@ static MprisPlayer *bus_find_by_pid(BusDaemon *b, pid_t pid) {
     return NULL;
 }
 
+static MprisPlayer *bus_find_by_busname(BusDaemon *b, const char *busname) {
+    for (int i = 0; i < b->n_players; i++)
+        if (strcmp(b->players[i].busname, busname) == 0)
+            return &b->players[i];
+    return NULL;
+}
+
 static MprisPlayer *bus_find_by_name(BusDaemon *b, const char *name) {
     if (!name || !name[0])
         return NULL;
@@ -934,13 +980,7 @@ static void bus_flush_pending_fetches(BusDaemon *b) {
         mpris_fetch_player_state(b->bus, p);
 
         pthread_mutex_lock(&g_bus_lock);
-        MprisPlayer *orig = NULL;
-        for (int j = 0; j < b->n_players; j++) {
-            if (strcmp(b->players[j].busname, p->busname) == 0) {
-                orig = &b->players[j];
-                break;
-            }
-        }
+        MprisPlayer *orig = bus_find_by_busname(b, p->busname);
         if (orig) {
             player_merge_state(orig, p);
             bus_emit_player(b, orig);
@@ -981,13 +1021,7 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
     mpris_fetch_player_state(b->bus, &tmp);
 
     pthread_mutex_lock(&g_bus_lock);
-    MprisPlayer *orig = NULL;
-    for (int j = 0; j < b->n_players; j++) {
-        if (strcmp(b->players[j].busname, busname) == 0) {
-            orig = &b->players[j];
-            break;
-        }
-    }
+    MprisPlayer *orig = bus_find_by_busname(b, busname);
     if (orig) {
         player_merge_state(orig, &tmp);
         bus_emit_player(b, orig);
@@ -1027,13 +1061,7 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
         mpris_fetch_player_state(b->bus, &tmp);
 
         pthread_mutex_lock(&g_bus_lock);
-        MprisPlayer *orig = NULL;
-        for (int j = 0; j < b->n_players; j++) {
-            if (strcmp(b->players[j].busname, busname) == 0) {
-                orig = &b->players[j];
-                break;
-            }
-        }
+        MprisPlayer *orig = bus_find_by_busname(b, busname);
         if (orig) {
             player_merge_state(orig, &tmp);
             if (!b->focused_player[0])
@@ -1136,6 +1164,161 @@ static void bus_discover_players(BusDaemon *b) {
 
 /* Signal handling */
 
+/* Combined state for `listen --snapshot` consumers. */
+static DaemonSink *stream_sink(PwDaemon *d, uint32_t stream_node) {
+    for (int i = 0; i < d->n_links; i++) {
+        if (d->links[i].id == 0 || d->links[i].output_node != stream_node)
+            continue;
+        for (int j = 0; j < d->n_sinks; j++)
+            if (d->sinks[j].base.id == d->links[i].input_node)
+                return &d->sinks[j];
+    }
+    return NULL;
+}
+
+static cJSON *build_snapshot(const char *changed) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "changed", changed ? changed : "");
+
+    cJSON *sinks = cJSON_AddArrayToObject(root, "sinks");
+    cJSON *default_sink = cJSON_AddObjectToObject(root, "default");
+    cJSON *streams = cJSON_AddArrayToObject(root, "streams");
+
+    if (g_pw) {
+        pw_thread_loop_lock(g_pw->loop);
+
+        for (int i = 0; i < g_pw->n_sinks; i++) {
+            DaemonSink *sk = &g_pw->sinks[i];
+            if (sk->base.id == 0)
+                continue;
+            bool is_default = strcmp(sk->name, g_pw->default_name) == 0;
+            cJSON_AddItemToArray(sinks, sink_to_json(sk, is_default));
+            if (is_default) {
+                cJSON_AddStringToObject(default_sink, "name", sk->name);
+                cJSON_AddNumberToObject(default_sink, "level", sk->base.level);
+                cJSON_AddBoolToObject(default_sink, "muted", sk->base.muted);
+                cJSON_AddStringToObject(default_sink, "icon",
+                                        volume_icon(sk->base.level, sk->base.muted));
+            }
+        }
+
+        char focused_name[64] = {0};
+        mpris_state_read(focused_name, sizeof(focused_name));
+
+        for (int i = 0; i < g_pw->n_streams; i++) {
+            DaemonStream *st = &g_pw->streams[i];
+            if (st->base.id == 0)
+                continue;
+            DaemonSink *target = stream_sink(g_pw, st->base.id);
+            cJSON *item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "name", st->name);
+            cJSON_AddNumberToObject(item, "level", st->base.level);
+            cJSON_AddBoolToObject(item, "muted", st->base.muted);
+            cJSON_AddStringToObject(item, "icon", volume_icon(st->base.level, st->base.muted));
+            cJSON_AddStringToObject(item, "sink", target ? target->name : "");
+            cJSON_AddStringToObject(item, "sink-nick", target ? target->nick : "");
+            cJSON_AddBoolToObject(item, "focused",
+                                  focused_name[0] && strcasecmp(st->name, focused_name) == 0);
+            cJSON_AddItemToArray(streams, item);
+        }
+
+        pw_thread_loop_unlock(g_pw->loop);
+    }
+
+    pthread_mutex_lock(&g_bus_lock);
+    cJSON *players = cJSON_AddArrayToObject(root, "players");
+    cJSON *focused_json = cJSON_AddObjectToObject(root, "player");
+    if (g_bus) {
+        for (int i = 0; i < g_bus->n_players; i++) {
+            MprisPlayer *p = &g_bus->players[i];
+            cJSON *item = cJSON_CreateObject();
+            mpris_player_add_json(item, p);
+            cJSON_AddBoolToObject(item, "focused",
+                                  strcmp(p->shortname, g_bus->focused_player) == 0);
+            cJSON_AddItemToArray(players, item);
+        }
+        cJSON_AddStringToObject(root, "focused-player", g_bus->focused_player);
+
+        MprisPlayer *focused = bus_find_by_name(g_bus, g_bus->focused_player);
+        if (focused)
+            mpris_player_add_json(focused_json, focused);
+    } else {
+        cJSON_AddStringToObject(root, "focused-player", "");
+    }
+    pthread_mutex_unlock(&g_bus_lock);
+
+    return root;
+}
+
+static bool has_snapshot_client(SockClient *clients, int n_clients) {
+    for (int i = 0; i < n_clients; i++)
+        if (clients[i].snapshot)
+            return true;
+    return false;
+}
+
+/* Push a fresh Position for the focused player once a second so consumers
+ * can draw a progress bar without polling. */
+static void refresh_position(SockClient *clients, int n_clients) {
+    char busname[128] = {0};
+    char status[32] = {0};
+    sd_bus *bus = NULL;
+
+    if (!has_snapshot_client(clients, n_clients))
+        return;
+
+    pthread_mutex_lock(&g_bus_lock);
+    if (g_bus) {
+        MprisPlayer *p = bus_find_by_name(g_bus, g_bus->focused_player);
+        for (int i = 0; !p && i < g_bus->n_players; i++)
+            if (strcmp(g_bus->players[i].status, "Playing") == 0)
+                p = &g_bus->players[i];
+        if (!p && g_bus->n_players > 0)
+            p = &g_bus->players[0];
+        if (p) {
+            s_copy(busname, sizeof(busname), p->busname);
+            s_copy(status, sizeof(status), p->status);
+        }
+        bus = g_bus->bus;
+    }
+    pthread_mutex_unlock(&g_bus_lock);
+
+    if (!bus || !busname[0] || strcmp(status, "Playing") != 0)
+        return;
+
+    sd_bus_message *reply = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int64_t pos_us = 0;
+    int r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &reply, "ss",
+                               MPRIS_PLAYER_IF, "Position");
+    sd_bus_error_free(&err);
+    if (r < 0)
+        return;
+    sd_bus_message_read(reply, "v", "x", &pos_us);
+    sd_bus_message_unref(reply);
+
+    bool found = false;
+    pthread_mutex_lock(&g_bus_lock);
+    MprisPlayer *focused = g_bus ? bus_find_by_busname(g_bus, busname) : NULL;
+    if (focused) {
+        focused->position = (double)pos_us / 1000000.0;
+        found = true;
+    }
+    pthread_mutex_unlock(&g_bus_lock);
+
+    if (found && has_snapshot_client(clients, n_clients)) {
+        cJSON *root = build_snapshot("position");
+        char *line = json_line(root);
+        cJSON_Delete(root);
+        if (!line)
+            return;
+        for (int i = 0; i < n_clients; i++)
+            if (clients[i].snapshot)
+                sock_client_queue(&clients[i], line);
+        free(line);
+    }
+}
+
 static volatile int g_running = 1;
 
 static int client_find(SockClient *clients, int n_clients, int fd) {
@@ -1229,6 +1412,7 @@ int daemon_run(void) {
     pw.wakeup_fd = wakeup[1];
 
     int sigfd = -1;
+    int timer_fd = -1;
     int server_fd = -1;
     int epfd = -1;
     SockClient clients[MAX_CLIENTS];
@@ -1344,6 +1528,18 @@ int daemon_run(void) {
     ev.data.fd = sigfd;
     epoll_ctl(epfd, EPOLL_CTL_ADD, sigfd, &ev);
 
+    /* 1 Hz position tick for progress bars */
+    timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (timer_fd < 0) {
+        log_err("timerfd_create: %s", strerror(errno));
+        goto err;
+    }
+    struct itimerspec tick = {.it_interval = {1, 0}, .it_value = {1, 0}};
+    timerfd_settime(timer_fd, 0, &tick, NULL);
+    ev.events = EPOLLIN;
+    ev.data.fd = timer_fd;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, timer_fd, &ev);
+
     log_info("daemon started");
 
     struct epoll_event events[16];
@@ -1370,10 +1566,17 @@ int daemon_run(void) {
                 char buf[64];
                 ssize_t nr = read(wakeup[0], buf, sizeof(buf));
                 (void)nr;
-                char *json;
-                while ((json = eq_pop())) {
-                    sock_broadcast(clients, &n_clients, json);
-                    free(json);
+                Event event;
+                while (eq_pop(&event)) {
+                    char *snap = NULL;
+                    if (has_snapshot_client(clients, n_clients)) {
+                        cJSON *root = build_snapshot(event.type);
+                        snap = json_line(root);
+                        cJSON_Delete(root);
+                    }
+                    sock_broadcast(clients, &n_clients, event.json, snap);
+                    free(snap);
+                    free(event.json);
                 }
                 clients_epoll_update(epfd, clients, n_clients);
                 bus_flush_pending_fetches(&bus);
@@ -1388,6 +1591,12 @@ int daemon_run(void) {
                 ssize_t nr = read(sigfd, &info, sizeof(info));
                 (void)nr;
                 g_running = 0;
+
+            } else if (fd == timer_fd) {
+                uint64_t ticks;
+                ssize_t nr = read(timer_fd, &ticks, sizeof(ticks));
+                (void)nr;
+                refresh_position(clients, n_clients);
 
             } else if (fd == server_fd) {
                 int cfd = sock_server_accept(server_fd);
@@ -1445,11 +1654,24 @@ int daemon_run(void) {
 
                 if (events[i].events & EPOLLIN) {
                     char drain[256];
-                    ssize_t nr = recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
+                    ssize_t nr = recv(fd, drain, sizeof(drain) - 1, MSG_DONTWAIT);
                     if (nr == 0 ||
                         (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                         client_remove(clients, &n_clients, ci, epfd);
                         continue;
+                    }
+                    if (nr > 0) {
+                        drain[nr] = '\0';
+                        if (!clients[ci].snapshot && strstr(drain, "snapshot")) {
+                            clients[ci].snapshot = true;
+                            cJSON *root = build_snapshot("snapshot");
+                            char *line = json_line(root);
+                            cJSON_Delete(root);
+                            if (line) {
+                                sock_client_queue(&clients[ci], line);
+                                free(line);
+                            }
+                        }
                     }
                 }
 
@@ -1481,6 +1703,8 @@ cleanup:
         sock_client_close(&clients[i]);
     if (sigfd >= 0)
         close(sigfd);
+    if (timer_fd >= 0)
+        close(timer_fd);
     if (server_fd >= 0)
         close(server_fd);
     if (epfd >= 0)

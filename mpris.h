@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 #include <cJSON.h>
@@ -57,6 +58,9 @@ typedef struct {
     char status[32];
     double volume;
     char trackid[256];
+    char art_url[512];
+    int64_t length_us;
+    double position;
     char loop_status[16];
     double rate;
     bool shuffle;

@@ -168,6 +168,7 @@ int sock_server_accept(int server_fd) {
 void sock_client_init(SockClient *client, int fd) {
     client->fd = fd;
     client->len = 0;
+    client->snapshot = false;
 }
 
 int sock_client_flush(SockClient *client) {
@@ -215,11 +216,13 @@ void sock_client_close(SockClient *client) {
     client->len = 0;
 }
 
-void sock_broadcast(SockClient *clients, int *n_clients, const char *json) {
+void sock_broadcast(SockClient *clients, int *n_clients, const char *json,
+                    const char *snapshot_json) {
     int i = 0;
 
     while (i < *n_clients) {
-        if (sock_client_queue(&clients[i], json) < 0) {
+        const char *line = (clients[i].snapshot && snapshot_json) ? snapshot_json : json;
+        if (sock_client_queue(&clients[i], line) < 0) {
             sock_client_close(&clients[i]);
             clients[i] = clients[--(*n_clients)];
         } else {
@@ -257,10 +260,16 @@ int sock_client_connect(void) {
     return fd;
 }
 
-void sock_client_listen(int fd, const char *type_filter, const char *player_filter) {
+void sock_client_listen(int fd, const char *type_filter, const char *player_filter, bool snapshot) {
     char buf[2048];
     char line[SOCK_LINE_MAX];
     int line_len = 0;
+
+    if (snapshot) {
+        const char request[] = "snapshot\n";
+        if (write(fd, request, sizeof(request) - 1) < 0)
+            return;
+    }
 
     while (1) {
         ssize_t n = read(fd, buf, sizeof(buf));
@@ -276,7 +285,12 @@ void sock_client_listen(int fd, const char *type_filter, const char *player_filt
                 /* apply filters if set */
                 int pass = 1;
 
-                if (pass && (type_filter || player_filter)) {
+                if (snapshot) {
+                    /* skip the delta initial-state burst */
+                    cJSON *root = cJSON_Parse(line);
+                    pass = root && cJSON_GetObjectItemCaseSensitive(root, "changed") != NULL;
+                    cJSON_Delete(root);
+                } else if (type_filter || player_filter) {
                     cJSON *root = cJSON_Parse(line);
                     if (root) {
                         if (type_filter) {
