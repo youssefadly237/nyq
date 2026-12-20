@@ -55,6 +55,7 @@
 typedef struct {
     char *json;
     char type[24];
+    bool internal;
 } Event;
 
 typedef struct {
@@ -66,12 +67,13 @@ typedef struct {
 static EventQueue eq = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 /* Takes ownership of json. */
-static void eq_push(char *json, const char *type) {
+static void eq_push(char *json, const char *type, bool internal) {
     pthread_mutex_lock(&eq.lock);
     int next = (eq.tail + 1) % EVENT_QUEUE_SIZE;
     if (next != eq.head) {
         eq.items[eq.tail].json = json;
         s_copy(eq.items[eq.tail].type, sizeof(eq.items[eq.tail].type), type ? type : "");
+        eq.items[eq.tail].internal = internal;
         json = NULL;
         eq.tail = next;
     }
@@ -105,7 +107,7 @@ static bool eq_pop(Event *ev) {
 
 /* Serialize a cJSON object to a newline-terminated string and push
  * it onto the event queue. Frees root. */
-static void eq_push_json(cJSON *root) {
+static void eq_push_json_ex(cJSON *root, bool internal) {
     cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     char type_name[24] = "";
     if (cJSON_IsString(type) && type->valuestring)
@@ -114,7 +116,16 @@ static void eq_push_json(cJSON *root) {
     char *line = json_line(root);
     cJSON_Delete(root);
     if (line)
-        eq_push(line, type_name);
+        eq_push(line, type_name, internal);
+}
+
+static void eq_push_json(cJSON *root) {
+    eq_push_json_ex(root, false);
+}
+
+/* Event that only refreshes snapshot clients (e.g. link changes). */
+static void eq_push_internal(const char *type) {
+    eq_push(NULL, type, true);
 }
 
 static void push_sink_switch_event(const char *name) {
@@ -135,8 +146,9 @@ static void push_player_event(const MprisPlayer *p) {
     eq_push_json(player_to_json(p));
 }
 
-/* Copy MPRIS-owned fields from src, keeping stream state already in dst. */
-static void player_merge_state(MprisPlayer *dst, const MprisPlayer *src) {
+/* Replace MPRIS-owned state from src, keeping stream-owned state in dst.
+ * src must be a copy of dst (plus whatever the fetch changed). */
+static void player_apply(MprisPlayer *dst, const MprisPlayer *src) {
     bool has_muted = dst->has_stream_muted;
     bool muted = dst->stream_muted;
     bool needs_fetch = dst->needs_fetch;
@@ -602,6 +614,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         d->links[idx].id = id;
         d->links[idx].output_node = (uint32_t)strtoul(out_str, NULL, 10);
         d->links[idx].input_node = (uint32_t)strtoul(in_str, NULL, 10);
+        eq_push_internal("link");
         return;
     }
 
@@ -775,6 +788,14 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
         spa_hook_remove(&d->metadata_listener);
         pw_proxy_destroy((struct pw_proxy *)d->metadata);
         d->metadata = NULL;
+    }
+
+    for (int i = 0; i < d->n_links; i++) {
+        if (d->links[i].id == id) {
+            d->links[i].id = 0;
+            eq_push_internal("link");
+            break;
+        }
     }
 
     for (int i = 0; i < d->n_pw_clients; i++) {
@@ -982,7 +1003,7 @@ static void bus_flush_pending_fetches(BusDaemon *b) {
         pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *orig = bus_find_by_busname(b, p->busname);
         if (orig) {
-            player_merge_state(orig, p);
+            player_apply(orig, p);
             bus_emit_player(b, orig);
         }
         pthread_mutex_unlock(&g_bus_lock);
@@ -1006,24 +1027,24 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
         return 0;
 
     char busname[256] = {0};
+    MprisPlayer tmp = {0};
     pthread_mutex_lock(&g_bus_lock);
     MprisPlayer *p = bus_find_by_unique(b, sender);
-    if (p)
-        snprintf(busname, sizeof(busname), "%s", p->busname);
+    if (p) {
+        s_copy(busname, sizeof(busname), p->busname);
+        tmp = *p;
+    }
     pthread_mutex_unlock(&g_bus_lock);
 
     if (!busname[0])
         return 0;
 
-    MprisPlayer tmp = {0};
-    snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
-    snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
     mpris_fetch_player_state(b->bus, &tmp);
 
     pthread_mutex_lock(&g_bus_lock);
     MprisPlayer *orig = bus_find_by_busname(b, busname);
     if (orig) {
-        player_merge_state(orig, &tmp);
+        player_apply(orig, &tmp);
         bus_emit_player(b, orig);
     }
     pthread_mutex_unlock(&g_bus_lock);
@@ -1043,19 +1064,18 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
 
     if (strlen(new_owner) > 0 && strlen(old_owner) == 0) {
         char busname[256] = {0};
+        MprisPlayer tmp = {0};
         pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *p = bus_add_player(b, name);
-        if (p)
-            snprintf(busname, sizeof(busname), "%s", p->busname);
+        if (p) {
+            s_copy(busname, sizeof(busname), p->busname);
+            tmp = *p;
+        }
         pthread_mutex_unlock(&g_bus_lock);
 
         if (!busname[0])
             return 0;
 
-        MprisPlayer tmp = {0};
-        snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
-        mpris_short_name(busname, tmp.shortname, sizeof(tmp.shortname));
-        snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
         mpris_resolve_unique(b->bus, &tmp);
         mpris_resolve_pid(b->bus, &tmp);
         mpris_fetch_player_state(b->bus, &tmp);
@@ -1063,7 +1083,7 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
         pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *orig = bus_find_by_busname(b, busname);
         if (orig) {
-            player_merge_state(orig, &tmp);
+            player_apply(orig, &tmp);
             if (!b->focused_player[0])
                 emit_player_and_switch(b, orig->shortname);
             else
@@ -1574,7 +1594,10 @@ int daemon_run(void) {
                         snap = json_line(root);
                         cJSON_Delete(root);
                     }
-                    sock_broadcast(clients, &n_clients, event.json, snap);
+                    if (event.json)
+                        sock_broadcast_delta(clients, &n_clients, event.json);
+                    if (snap)
+                        sock_broadcast_snapshot(clients, &n_clients, snap);
                     free(snap);
                     free(event.json);
                 }

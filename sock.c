@@ -216,19 +216,29 @@ void sock_client_close(SockClient *client) {
     client->len = 0;
 }
 
-void sock_broadcast(SockClient *clients, int *n_clients, const char *json,
-                    const char *snapshot_json) {
+static void broadcast_to(SockClient *clients, int *n_clients, const char *json, bool snapshot) {
     int i = 0;
 
     while (i < *n_clients) {
-        const char *line = (clients[i].snapshot && snapshot_json) ? snapshot_json : json;
-        if (sock_client_queue(&clients[i], line) < 0) {
+        if (clients[i].snapshot != snapshot) {
+            i++;
+            continue;
+        }
+        if (sock_client_queue(&clients[i], json) < 0) {
             sock_client_close(&clients[i]);
             clients[i] = clients[--(*n_clients)];
         } else {
             i++;
         }
     }
+}
+
+void sock_broadcast_delta(SockClient *clients, int *n_clients, const char *json) {
+    broadcast_to(clients, n_clients, json, false);
+}
+
+void sock_broadcast_snapshot(SockClient *clients, int *n_clients, const char *json) {
+    broadcast_to(clients, n_clients, json, true);
 }
 
 /* Client */

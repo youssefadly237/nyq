@@ -47,11 +47,12 @@ bool sock_client_has_pending(const SockClient *client);
 
 void sock_client_close(SockClient *client);
 
-/* Queue to all clients, dropping any whose connection fails or whose
- * buffer overflows. Clients that requested snapshots get snapshot_json
- * when it is not NULL. */
-void sock_broadcast(SockClient *clients, int *n_clients, const char *json,
-                    const char *snapshot_json);
+/* Queue json to every delta client, dropping any whose connection fails
+ * or whose buffer overflows. */
+void sock_broadcast_delta(SockClient *clients, int *n_clients, const char *json);
+
+/* Queue json to every snapshot client, same dropping rules. */
+void sock_broadcast_snapshot(SockClient *clients, int *n_clients, const char *json);
 
 /* ------------------------------------------------------------------ */
 /* Client side (used by nyq listen)                                     */
