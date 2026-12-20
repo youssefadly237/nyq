@@ -133,7 +133,7 @@ typedef struct {
     char shortname[64];
 } PlayerEntry;
 
-static int list_active_players(sd_bus *bus, PlayerEntry *out, int max) {
+static int list_active_players(sd_bus *bus, const char *filter, PlayerEntry *out, int max) {
     sd_bus_message *reply = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r, count = 0;
@@ -153,6 +153,8 @@ static int list_active_players(sd_bus *bus, PlayerEntry *out, int max) {
     const char *bname;
     while (sd_bus_message_read_basic(reply, 's', &bname) > 0 && count < max) {
         if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
+            continue;
+        if (filter && match_rank(bname + strlen(MPRIS_PREFIX), filter) == 0)
             continue;
 
         /* check status */
@@ -336,7 +338,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
     /* cycle commands use their own logic */
     if (cmd == MPRIS_CMD_CYCLE_NEXT || cmd == MPRIS_CMD_CYCLE_PREV) {
         PlayerEntry players[16];
-        int n = list_active_players(bus, players, 16);
+        int n = list_active_players(bus, NULL, players, 16);
 
         if (n == 0) {
             emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
@@ -377,7 +379,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
     /* status: list all active players with focused flag */
     if (cmd == MPRIS_CMD_STATUS) {
         PlayerEntry players[16];
-        int n = list_active_players(bus, players, 16);
+        int n = list_active_players(bus, name, players, 16);
 
         char focused[64] = {0};
         mpris_state_read(focused, sizeof(focused));
