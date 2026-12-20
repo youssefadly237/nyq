@@ -919,7 +919,7 @@ static PlayerState *bus_add_player(BusDaemon *b, const char *busname) {
     PlayerState *p = &b->players[b->n_players++];
     memset(p, 0, sizeof(*p));
     snprintf(p->busname, sizeof(p->busname), "%s", busname);
-    snprintf(p->shortname, sizeof(p->shortname), "%s", busname + strlen(MPRIS_PREFIX));
+    mpris_short_name(busname, p->shortname, sizeof(p->shortname));
     snprintf(p->status, sizeof(p->status), "%s", "Stopped");
     return p;
 }
@@ -1208,7 +1208,7 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
 
         PlayerState tmp = {0};
         snprintf(tmp.busname, sizeof(tmp.busname), "%s", busname);
-        snprintf(tmp.shortname, sizeof(tmp.shortname), "%s", busname + strlen(MPRIS_PREFIX));
+        mpris_short_name(busname, tmp.shortname, sizeof(tmp.shortname));
         snprintf(tmp.status, sizeof(tmp.status), "%s", "Stopped");
         bus_resolve_unique(b, &tmp);
         bus_resolve_pid(b, &tmp);

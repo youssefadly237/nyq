@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -57,6 +58,35 @@ void mpris_state_read(char *buf, int len) {
     fclose(f);
 }
 
+void mpris_short_name(const char *busname, char *buf, size_t len) {
+    const char *p = busname;
+    if (strncmp(p, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) == 0)
+        p += strlen(MPRIS_PREFIX);
+
+    s_copy(buf, len, p);
+    char *dot = strrchr(buf, '.');
+    if (dot && strncmp(dot, ".instance", 9) == 0)
+        *dot = '\0';
+}
+
+/* 3 = exact, 2 = dot-component prefix, 1 = substring, 0 = no match */
+static int match_rank(const char *player, const char *name) {
+    if (!name || !name[0])
+        return 3;
+    if (strcasecmp(player, name) == 0)
+        return 3;
+
+    size_t plen = strlen(player);
+    size_t nlen = strlen(name);
+    if (nlen < plen && strncasecmp(player, name, nlen) == 0 && player[nlen] == '.')
+        return 2;
+    if (plen < nlen && strncasecmp(name, player, plen) == 0 && name[plen] == '.')
+        return 2;
+    if (strcasestr(player, name))
+        return 1;
+    return 0;
+}
+
 /* Resolve player name -> full bus name */
 
 static int resolve_player(sd_bus *bus, const char *name, char *buf, int len) {
@@ -78,20 +108,22 @@ static int resolve_player(sd_bus *bus, const char *name, char *buf, int len) {
     }
 
     const char *bname;
-    int found = 0;
+    int best = 0;
     while (sd_bus_message_read_basic(reply, 's', &bname) > 0) {
         if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
             continue;
         const char *player = bname + strlen(MPRIS_PREFIX);
-        if (!name || strstr(player, name)) {
+        int rank = match_rank(player, name);
+        if (rank > best) {
+            best = rank;
             s_copy(buf, len, bname);
-            found = 1;
-            break;
+            if (rank == 3)
+                break;
         }
     }
     sd_bus_message_exit_container(reply);
     sd_bus_message_unref(reply);
-    return found ? 0 : -1;
+    return best > 0 ? 0 : -1;
 }
 
 /* List active players (Playing or Paused) */
@@ -142,8 +174,7 @@ static int list_active_players(sd_bus *bus, PlayerEntry *out, int max) {
             continue;
 
         snprintf(out[count].busname, sizeof(out[count].busname), "%s", bname);
-        snprintf(out[count].shortname, sizeof(out[count].shortname), "%s",
-                 bname + strlen(MPRIS_PREFIX));
+        mpris_short_name(bname, out[count].shortname, sizeof(out[count].shortname));
         count++;
     }
     sd_bus_message_exit_container(reply);
@@ -285,10 +316,9 @@ typedef enum {
 } MprisCmd;
 
 static const char *short_name(const char *busname) {
-    const char *p = strstr(busname, MPRIS_PREFIX);
-    if (p)
-        return p + strlen(MPRIS_PREFIX);
-    return busname;
+    static char buf[64];
+    mpris_short_name(busname, buf, sizeof(buf));
+    return buf;
 }
 
 static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
