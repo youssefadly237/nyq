@@ -8,30 +8,38 @@
 #include <systemd/sd-bus.h>
 
 /* One-shot MPRIS player operations via sd-bus.
- * NAME is a partial match: "spotify" matches "org.mpris.MediaPlayer2.spotify".
- * If NAME is NULL, the first available player is used.
  * All functions print JSON to stdout and return 0 on success, -1 on error.
- * If player is not running, prints a Stopped event and returns 0. */
+ * If no player is running, a Stopped event is printed and 0 returned. */
 
-int mpris_oneshot_status(const char *name);
-int mpris_oneshot_play_pause(const char *name);
-int mpris_oneshot_track_next(const char *name);
-int mpris_oneshot_track_prev(const char *name);
-int mpris_oneshot_vol_up(const char *name);
-int mpris_oneshot_vol_down(const char *name);
-int mpris_oneshot_play(const char *name);
-int mpris_oneshot_pause(const char *name);
-int mpris_oneshot_stop(const char *name);
-int mpris_oneshot_position(const char *name);
-int mpris_oneshot_seek(const char *offset, const char *name);
-int mpris_oneshot_seek_abs(const char *position, const char *name);
-int mpris_oneshot_volume(const char *level, const char *name);
-int mpris_oneshot_loop(const char *mode, const char *name);
-int mpris_oneshot_shuffle(const char *mode, const char *name);
-int mpris_oneshot_open(const char *uri, const char *name);
-int mpris_oneshot_metadata(int nargs, char *const *args);
+/* Which players a command applies to. All fields are optional. */
+typedef struct {
+    const char *player; /* ordered comma list, %any allowed */
+    const char *ignore; /* comma list */
+    bool all;           /* act on every selected player, not just the first */
+} MprisSelection;
+
+int mpris_oneshot_status(const MprisSelection *sel);
+int mpris_oneshot_play_pause(const MprisSelection *sel);
+int mpris_oneshot_play(const MprisSelection *sel);
+int mpris_oneshot_pause(const MprisSelection *sel);
+int mpris_oneshot_stop(const MprisSelection *sel);
+int mpris_oneshot_track_next(const MprisSelection *sel);
+int mpris_oneshot_track_prev(const MprisSelection *sel);
+int mpris_oneshot_position(const MprisSelection *sel);
+int mpris_oneshot_seek(const MprisSelection *sel, const char *offset);
+int mpris_oneshot_seek_abs(const MprisSelection *sel, const char *position);
+int mpris_oneshot_vol_up(const MprisSelection *sel);
+int mpris_oneshot_vol_down(const MprisSelection *sel);
+int mpris_oneshot_volume(const MprisSelection *sel, const char *level);
+int mpris_oneshot_loop(const MprisSelection *sel, const char *mode);
+int mpris_oneshot_shuffle(const MprisSelection *sel, const char *mode);
+int mpris_oneshot_open(const MprisSelection *sel, const char *uri);
+int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *args);
 int mpris_oneshot_cycle_next(void);
 int mpris_oneshot_cycle_prev(void);
+
+/* Print every MPRIS player name. */
+int mpris_list_players(void);
 
 #define MPRIS_MAX_PLAYERS 16
 

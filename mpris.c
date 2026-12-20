@@ -18,6 +18,8 @@
 #define DBUS_NAME "org.freedesktop.DBus"
 #define DBUS_PATH "/org/freedesktop/DBus"
 
+#define MPRIS_MAX_TARGETS 32
+
 /* State file */
 
 const char *mpris_state_path(void) {
@@ -88,76 +90,71 @@ int mpris_match_rank(const char *player, const char *name) {
     return 0;
 }
 
+/* List all MPRIS bus names. */
+static int list_names(sd_bus *bus, char names[][128], int max) {
+    sd_bus_message *reply = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int count = 0;
+
+    int r =
+        sd_bus_call_method(bus, DBUS_NAME, DBUS_PATH, DBUS_NAME, "ListNames", &err, &reply, NULL);
+    sd_bus_error_free(&err);
+    if (r < 0)
+        return 0;
+
+    if (sd_bus_message_enter_container(reply, 'a', "s") < 0) {
+        sd_bus_message_unref(reply);
+        return 0;
+    }
+
+    const char *bname = NULL;
+    while (sd_bus_message_read_basic(reply, 's', &bname) > 0 && count < max) {
+        if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) == 0) {
+            s_copy(names[count], 128, bname);
+            count++;
+        }
+        bname = NULL;
+    }
+
+    sd_bus_message_exit_container(reply);
+    sd_bus_message_unref(reply);
+    return count;
+}
+
 /* Resolve player name -> full bus name */
 
 int mpris_resolve_player(sd_bus *bus, const char *name, char *buf, size_t len) {
-    sd_bus_message *reply = NULL;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r;
+    char names[MPRIS_MAX_TARGETS][128];
+    int n = list_names(bus, names, MPRIS_MAX_TARGETS);
 
-    r = sd_bus_call_method(bus, DBUS_NAME, DBUS_PATH, DBUS_NAME, "ListNames", &err, &reply, NULL);
-    if (r < 0) {
-        fprintf(stderr, "nyq: ListNames failed: %s\n", err.message);
-        sd_bus_error_free(&err);
-        return -1;
-    }
-
-    r = sd_bus_message_enter_container(reply, 'a', "s");
-    if (r < 0) {
-        sd_bus_message_unref(reply);
-        return -1;
-    }
-
-    const char *bname;
     int best = 0;
-    while (sd_bus_message_read_basic(reply, 's', &bname) > 0) {
-        if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
-            continue;
-        const char *player = bname + strlen(MPRIS_PREFIX);
-        int rank = mpris_match_rank(player, name);
+    for (int i = 0; i < n; i++) {
+        int rank = mpris_match_rank(names[i] + strlen(MPRIS_PREFIX), name);
         if (rank > best) {
             best = rank;
-            s_copy(buf, len, bname);
+            s_copy(buf, len, names[i]);
             if (rank == 3)
                 break;
         }
     }
-    sd_bus_message_exit_container(reply);
-    sd_bus_message_unref(reply);
     return best > 0 ? 0 : -1;
 }
 
 /* List active players (Playing or Paused) */
 
 int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out, int max) {
-    sd_bus_message *reply = NULL;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r, count = 0;
+    char names[MPRIS_MAX_TARGETS][128];
+    int n_names = list_names(bus, names, MPRIS_MAX_TARGETS);
+    int count = 0;
 
-    r = sd_bus_call_method(bus, DBUS_NAME, DBUS_PATH, DBUS_NAME, "ListNames", &err, &reply, NULL);
-    if (r < 0) {
-        sd_bus_error_free(&err);
-        return 0;
-    }
-
-    r = sd_bus_message_enter_container(reply, 'a', "s");
-    if (r < 0) {
-        sd_bus_message_unref(reply);
-        return 0;
-    }
-
-    const char *bname;
-    while (sd_bus_message_read_basic(reply, 's', &bname) > 0 && count < max) {
-        if (strncmp(bname, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
-            continue;
-        if (filter && mpris_match_rank(bname + strlen(MPRIS_PREFIX), filter) == 0)
+    for (int i = 0; i < n_names && count < max; i++) {
+        if (filter && mpris_match_rank(names[i] + strlen(MPRIS_PREFIX), filter) == 0)
             continue;
 
-        /* check status */
         sd_bus_message *sreply = NULL;
         sd_bus_error serr = SD_BUS_ERROR_NULL;
-        r = sd_bus_call_method(bus, bname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &serr, &sreply, "ss",
-                               MPRIS_PLAYER_IF, "PlaybackStatus");
+        int r = sd_bus_call_method(bus, names[i], MPRIS_PATH, MPRIS_PROPS_IF, "Get", &serr, &sreply,
+                                   "ss", MPRIS_PLAYER_IF, "PlaybackStatus");
         sd_bus_error_free(&serr);
         if (r < 0)
             continue;
@@ -166,23 +163,20 @@ int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out,
         char status_copy[32] = {0};
         sd_bus_message_read(sreply, "v", "s", &status);
         if (status)
-            snprintf(status_copy, sizeof(status_copy), "%s", status);
+            s_copy(status_copy, sizeof(status_copy), status);
+        sd_bus_message_unref(sreply);
 
         int active = status_copy[0] &&
                      (strcmp(status_copy, "Playing") == 0 || strcmp(status_copy, "Paused") == 0);
-        sd_bus_message_unref(sreply);
-
         if (!active)
             continue;
 
         MprisPlayer *e = &out[count++];
         memset(e, 0, sizeof(*e));
-        snprintf(e->busname, sizeof(e->busname), "%s", bname);
-        mpris_short_name(bname, e->shortname, sizeof(e->shortname));
-        snprintf(e->status, sizeof(e->status), "%s", status_copy);
+        s_copy(e->busname, sizeof(e->busname), names[i]);
+        mpris_short_name(names[i], e->shortname, sizeof(e->shortname));
+        s_copy(e->status, sizeof(e->status), status_copy);
     }
-    sd_bus_message_exit_container(reply);
-    sd_bus_message_unref(reply);
     return count;
 }
 
@@ -442,7 +436,7 @@ void mpris_player_add_json(cJSON *root, const MprisPlayer *p) {
 
 static void emit_state(sd_bus *bus, const char *busname, const char *shortname) {
     MprisPlayer player = {0};
-    snprintf(player.busname, sizeof(player.busname), "%s", busname);
+    s_copy(player.busname, sizeof(player.busname), busname);
 
     if (mpris_fetch_player_state(bus, &player) < 0) {
         emit_player(STDOUT_FILENO, shortname, "", "", "Stopped", 0.0);
@@ -475,11 +469,84 @@ typedef enum {
     MPRIS_CMD_CYCLE_PREV,
 } MprisCmd;
 
-static const char *short_name(const char *busname) {
-    static char buf[64];
-    mpris_short_name(busname, buf, sizeof(buf));
-    return buf;
+/* Selection */
+
+static bool name_in_list(const char *name, const char *list, bool allow_any) {
+    if (!list || !list[0])
+        return false;
+
+    char copy[512];
+    s_copy(copy, sizeof(copy), list);
+
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (allow_any && strcmp(tok, "%any") == 0)
+            return true;
+        if (mpris_match_rank(name, tok) > 0)
+            return true;
+    }
+    return false;
 }
+
+static bool selection_ignored(const MprisSelection *sel, const char *busname) {
+    return sel->ignore && name_in_list(busname + strlen(MPRIS_PREFIX), sel->ignore, false);
+}
+
+static bool selection_matches(const MprisSelection *sel, const char *busname) {
+    if (selection_ignored(sel, busname))
+        return false;
+    if (sel->player && sel->player[0])
+        return name_in_list(busname + strlen(MPRIS_PREFIX), sel->player, true);
+    return true;
+}
+
+static void target_add(char out[][128], int *n, int max, const char *busname) {
+    for (int i = 0; i < *n; i++)
+        if (strcmp(out[i], busname) == 0)
+            return;
+    if (*n >= max)
+        return;
+    s_copy(out[*n], 128, busname);
+    (*n)++;
+}
+
+static int select_targets(sd_bus *bus, const MprisSelection *sel, char out[][128], int max) {
+    char names[MPRIS_MAX_TARGETS][128];
+    int n_names = list_names(bus, names, MPRIS_MAX_TARGETS);
+    int n = 0;
+
+    if (sel->player && sel->player[0]) {
+        char list[512];
+        s_copy(list, sizeof(list), sel->player);
+        char *save = NULL;
+        for (char *tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            for (int i = 0; i < n_names; i++) {
+                const char *suffix = names[i] + strlen(MPRIS_PREFIX);
+                if ((strcmp(tok, "%any") == 0 || mpris_match_rank(suffix, tok) > 0) &&
+                    !selection_ignored(sel, names[i]))
+                    target_add(out, &n, max, names[i]);
+            }
+        }
+    } else {
+        char focused[64] = {0};
+        mpris_state_read(focused, sizeof(focused));
+        for (int i = 0; i < n_names; i++) {
+            char pname[64];
+            mpris_short_name(names[i], pname, sizeof(pname));
+            if (focused[0] && strcmp(pname, focused) == 0 && selection_matches(sel, names[i]))
+                target_add(out, &n, max, names[i]);
+        }
+        for (int i = 0; i < n_names; i++)
+            if (selection_matches(sel, names[i]))
+                target_add(out, &n, max, names[i]);
+    }
+
+    if (!sel->all && n > 1)
+        n = 1;
+    return n;
+}
+
+/* Property helpers */
 
 static void player_call(sd_bus *bus, const char *busname, const char *method) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -538,178 +605,27 @@ static void settle_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
-    sd_bus *bus = NULL;
+/* Look up a metadata key, accepting the bare name ("album") as well as
+ * the full form ("xesam:album"). */
+static cJSON *metadata_item(cJSON *meta, const char *key) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(meta, key);
+    if (item)
+        return item;
+
+    char full[128];
+    snprintf(full, sizeof(full), "xesam:%s", key);
+    item = cJSON_GetObjectItemCaseSensitive(meta, full);
+    if (item)
+        return item;
+
+    snprintf(full, sizeof(full), "mpris:%s", key);
+    return cJSON_GetObjectItemCaseSensitive(meta, full);
+}
+
+static void run_action(sd_bus *bus, const char *busname, MprisCmd cmd, const char *arg) {
     sd_bus_error err = SD_BUS_ERROR_NULL;
-    char busname[128] = {0};
-    int r;
-
-    r = sd_bus_open_user(&bus);
-    if (r < 0) {
-        fprintf(stderr, "nyq: sd_bus_open_user failed: %s\n", strerror(-r));
-        return -1;
-    }
-
-    /* cycle commands use their own logic */
-    if (cmd == MPRIS_CMD_CYCLE_NEXT || cmd == MPRIS_CMD_CYCLE_PREV) {
-        MprisPlayer players[MPRIS_MAX_PLAYERS];
-        int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
-
-        if (n == 0) {
-            emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
-            sd_bus_unref(bus);
-            return 0;
-        }
-
-        /* find current in state file */
-        char cur[64] = {0};
-        mpris_state_read(cur, sizeof(cur));
-
-        int cur_idx = -1;
-        for (int i = 0; i < n; i++) {
-            if (strcmp(players[i].shortname, cur) == 0) {
-                cur_idx = i;
-                break;
-            }
-        }
-
-        int dir = (cmd == MPRIS_CMD_CYCLE_NEXT) ? +1 : -1;
-        int next_idx;
-        if (cur_idx < 0)
-            next_idx = dir > 0 ? 0 : n - 1;
-        else
-            next_idx = (cur_idx + dir + n) % n;
-
-        mpris_state_write(players[next_idx].shortname);
-        emit_state(bus, players[next_idx].busname, players[next_idx].shortname);
-        {
-            sd_bus_message *m = NULL;
-            r = sd_bus_message_new_signal(bus, &m, "/org/nyq/player", "org.nyq", "PlayerSwitched");
-            if (r >= 0) {
-                sd_bus_message_append(m, "s", players[next_idx].shortname);
-                sd_bus_send(bus, m, NULL);
-                sd_bus_message_unref(m);
-            }
-        }
-        sd_bus_unref(bus);
-        return 0;
-    }
-
-    /* status: list all active players with focused flag */
-    if (cmd == MPRIS_CMD_STATUS) {
-        MprisPlayer players[MPRIS_MAX_PLAYERS];
-        int n = mpris_list_active_players(bus, name, players, MPRIS_MAX_PLAYERS);
-
-        char focused[64] = {0};
-        mpris_state_read(focused, sizeof(focused));
-
-        cJSON *arr = cJSON_CreateArray();
-        for (int i = 0; i < n; i++) {
-            mpris_fetch_player_state(bus, &players[i]);
-
-            cJSON *item = cJSON_CreateObject();
-            mpris_player_add_json(item, &players[i]);
-            cJSON_AddBoolToObject(item, "focused", strcmp(players[i].shortname, focused) == 0);
-            cJSON_AddItemToArray(arr, item);
-        }
-
-        emit_player_list(STDOUT_FILENO, arr);
-        sd_bus_unref(bus);
-        return 0;
-    }
-
-    /* all other commands: resolve player first */
-
-    /* for named commands, check state file if no name given */
-    char state_name[64] = {0};
-    if (!name) {
-        mpris_state_read(state_name, sizeof(state_name));
-        if (state_name[0])
-            name = state_name;
-    }
-
-    if (mpris_resolve_player(bus, name, busname, sizeof(busname)) < 0) {
-        const char *display = name ? name : "player";
-        emit_player(STDOUT_FILENO, display, "", "", "Stopped", 0.0);
-        sd_bus_unref(bus);
-        return 0;
-    }
-
-    const char *pname = short_name(busname);
-
-    if (cmd == MPRIS_CMD_POSITION) {
-        sd_bus_message *preply = NULL;
-        int64_t pos_us = 0;
-        r = sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err, &preply, "ss",
-                               MPRIS_PLAYER_IF, "Position");
-        sd_bus_error_free(&err);
-        if (r >= 0) {
-            sd_bus_message_read(preply, "v", "x", &pos_us);
-            sd_bus_message_unref(preply);
-            cJSON *root = cJSON_CreateObject();
-            cJSON_AddStringToObject(root, "type", "position");
-            cJSON_AddStringToObject(root, "name", pname);
-            cJSON_AddNumberToObject(root, "position", (double)pos_us / 1000000.0);
-            emit_json(STDOUT_FILENO, root);
-            cJSON_Delete(root);
-        }
-        sd_bus_unref(bus);
-        return 0;
-    }
-
-    if (cmd == MPRIS_CMD_LOOP || cmd == MPRIS_CMD_SHUFFLE) {
-        bool is_loop = cmd == MPRIS_CMD_LOOP;
-        cJSON *root = cJSON_CreateObject();
-        cJSON_AddStringToObject(root, "type", is_loop ? "loop" : "shuffle");
-        cJSON_AddStringToObject(root, "name", pname);
-
-        if (is_loop) {
-            static const char *const modes[] = {"None", "Track", "Playlist"};
-            char value[32] = {0};
-            get_string_prop(bus, busname, "LoopStatus", value, sizeof(value));
-            const char *set = NULL;
-            for (size_t j = 0; arg && j < 3; j++)
-                if (strcasecmp(arg, modes[j]) == 0)
-                    set = modes[j];
-            if (set) {
-                sd_bus_error serr = SD_BUS_ERROR_NULL;
-                int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF,
-                                             "LoopStatus", &serr, "s", set);
-                if (sr < 0)
-                    fprintf(stderr, "nyq: cannot set LoopStatus: %s\n",
-                            serr.message ? serr.message : strerror(-sr));
-                sd_bus_error_free(&serr);
-                for (int j = 0; sr >= 0 && j < 20 && strcmp(value, set) != 0; j++) {
-                    settle_ms(50);
-                    get_string_prop(bus, busname, "LoopStatus", value, sizeof(value));
-                }
-            }
-            cJSON_AddStringToObject(root, "loop", value);
-        } else {
-            bool value = false;
-            get_bool_prop(bus, busname, "Shuffle", &value);
-            if (arg && (strcasecmp(arg, "on") == 0 || strcasecmp(arg, "off") == 0)) {
-                bool on = strcasecmp(arg, "on") == 0;
-                sd_bus_error serr = SD_BUS_ERROR_NULL;
-                int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Shuffle",
-                                             &serr, "b", on);
-                if (sr < 0)
-                    fprintf(stderr, "nyq: cannot set Shuffle: %s\n",
-                            serr.message ? serr.message : strerror(-sr));
-                sd_bus_error_free(&serr);
-                for (int j = 0; sr >= 0 && j < 20 && value != on; j++) {
-                    settle_ms(50);
-                    get_bool_prop(bus, busname, "Shuffle", &value);
-                }
-            }
-            cJSON_AddBoolToObject(root, "shuffle", value);
-        }
-
-        emit_json(STDOUT_FILENO, root);
-        cJSON_Delete(root);
-        sd_bus_unref(bus);
-        return 0;
-    }
+    char pname[64];
+    mpris_short_name(busname, pname, sizeof(pname));
 
     switch (cmd) {
     case MPRIS_CMD_PLAY_PAUSE:
@@ -746,7 +662,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
         break;
     case MPRIS_CMD_SEEK_ABS: {
         MprisPlayer target = {0};
-        snprintf(target.busname, sizeof(target.busname), "%s", busname);
+        s_copy(target.busname, sizeof(target.busname), busname);
         if (arg && mpris_fetch_player_state(bus, &target) == 0 && target.trackid[0]) {
             sd_bus_call_method(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "SetPosition", &err, NULL,
                                "ox", target.trackid, (int64_t)(strtod(arg, NULL) * 1000000.0));
@@ -784,109 +700,250 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd, const char *arg) {
         }
         break;
     }
-    case MPRIS_CMD_STATUS:
-        break;
+    case MPRIS_CMD_LOOP: {
+        static const char *const modes[] = {"None", "Track", "Playlist"};
+        char value[32] = {0};
+        get_string_prop(bus, busname, "LoopStatus", value, sizeof(value));
+
+        const char *set = NULL;
+        for (size_t j = 0; arg && j < 3; j++)
+            if (strcasecmp(arg, modes[j]) == 0)
+                set = modes[j];
+
+        if (set) {
+            sd_bus_error serr = SD_BUS_ERROR_NULL;
+            int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "LoopStatus",
+                                         &serr, "s", set);
+            if (sr < 0)
+                fprintf(stderr, "nyq: cannot set LoopStatus: %s\n",
+                        serr.message ? serr.message : strerror(-sr));
+            sd_bus_error_free(&serr);
+            for (int j = 0; sr >= 0 && j < 20 && strcmp(value, set) != 0; j++) {
+                settle_ms(50);
+                get_string_prop(bus, busname, "LoopStatus", value, sizeof(value));
+            }
+        }
+
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "loop");
+        cJSON_AddStringToObject(root, "name", pname);
+        cJSON_AddStringToObject(root, "loop", value);
+        emit_json(STDOUT_FILENO, root);
+        cJSON_Delete(root);
+        return;
+    }
+    case MPRIS_CMD_SHUFFLE: {
+        bool value = false;
+        get_bool_prop(bus, busname, "Shuffle", &value);
+
+        if (arg && (strcasecmp(arg, "on") == 0 || strcasecmp(arg, "off") == 0)) {
+            bool on = strcasecmp(arg, "on") == 0;
+            sd_bus_error serr = SD_BUS_ERROR_NULL;
+            int sr = sd_bus_set_property(bus, busname, MPRIS_PATH, MPRIS_PLAYER_IF, "Shuffle",
+                                         &serr, "b", on);
+            if (sr < 0)
+                fprintf(stderr, "nyq: cannot set Shuffle: %s\n",
+                        serr.message ? serr.message : strerror(-sr));
+            sd_bus_error_free(&serr);
+            for (int j = 0; sr >= 0 && j < 20 && value != on; j++) {
+                settle_ms(50);
+                get_bool_prop(bus, busname, "Shuffle", &value);
+            }
+        }
+
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "shuffle");
+        cJSON_AddStringToObject(root, "name", pname);
+        cJSON_AddBoolToObject(root, "shuffle", value);
+        emit_json(STDOUT_FILENO, root);
+        cJSON_Delete(root);
+        return;
+    }
     default:
         break;
     }
 
-    /* update state file with resolved player */
-    mpris_state_write(pname);
     emit_state(bus, busname, pname);
+}
+
+static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char *arg) {
+    sd_bus *bus = NULL;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    MprisSelection empty = {0};
+    int r;
+
+    if (!sel)
+        sel = &empty;
+
+    r = sd_bus_open_user(&bus);
+    if (r < 0) {
+        fprintf(stderr, "nyq: sd_bus_open_user failed: %s\n", strerror(-r));
+        return -1;
+    }
+
+    if (cmd == MPRIS_CMD_CYCLE_NEXT || cmd == MPRIS_CMD_CYCLE_PREV) {
+        MprisPlayer players[MPRIS_MAX_PLAYERS];
+        int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
+
+        if (n == 0) {
+            emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+            sd_bus_unref(bus);
+            return 0;
+        }
+
+        char cur[64] = {0};
+        mpris_state_read(cur, sizeof(cur));
+
+        int cur_idx = -1;
+        for (int i = 0; i < n; i++) {
+            if (strcmp(players[i].shortname, cur) == 0) {
+                cur_idx = i;
+                break;
+            }
+        }
+
+        int dir = (cmd == MPRIS_CMD_CYCLE_NEXT) ? +1 : -1;
+        int next_idx;
+        if (cur_idx < 0)
+            next_idx = dir > 0 ? 0 : n - 1;
+        else
+            next_idx = (cur_idx + dir + n) % n;
+
+        mpris_state_write(players[next_idx].shortname);
+        emit_state(bus, players[next_idx].busname, players[next_idx].shortname);
+
+        sd_bus_message *m = NULL;
+        r = sd_bus_message_new_signal(bus, &m, "/org/nyq/player", "org.nyq", "PlayerSwitched");
+        if (r >= 0) {
+            sd_bus_message_append(m, "s", players[next_idx].shortname);
+            sd_bus_send(bus, m, NULL);
+            sd_bus_message_unref(m);
+        }
+        sd_bus_unref(bus);
+        return 0;
+    }
+
+    if (cmd == MPRIS_CMD_STATUS) {
+        MprisPlayer players[MPRIS_MAX_PLAYERS];
+        int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
+
+        char focused[64] = {0};
+        mpris_state_read(focused, sizeof(focused));
+
+        cJSON *arr = cJSON_CreateArray();
+        for (int i = 0; i < n; i++) {
+            if (!selection_matches(sel, players[i].busname))
+                continue;
+            mpris_fetch_player_state(bus, &players[i]);
+
+            cJSON *item = cJSON_CreateObject();
+            mpris_player_add_json(item, &players[i]);
+            cJSON_AddBoolToObject(item, "focused", strcmp(players[i].shortname, focused) == 0);
+            cJSON_AddItemToArray(arr, item);
+        }
+
+        emit_player_list(STDOUT_FILENO, arr);
+        sd_bus_unref(bus);
+        return 0;
+    }
+
+    char targets[MPRIS_MAX_TARGETS][128];
+    int n = select_targets(bus, sel, targets, MPRIS_MAX_TARGETS);
+
+    if (cmd == MPRIS_CMD_POSITION) {
+        if (n == 0) {
+            emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+        } else {
+            sd_bus_message *preply = NULL;
+            int64_t pos_us = 0;
+            r = sd_bus_call_method(bus, targets[0], MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err,
+                                   &preply, "ss", MPRIS_PLAYER_IF, "Position");
+            sd_bus_error_free(&err);
+            if (r >= 0) {
+                sd_bus_message_read(preply, "v", "x", &pos_us);
+                sd_bus_message_unref(preply);
+                cJSON *root = cJSON_CreateObject();
+                cJSON_AddStringToObject(root, "type", "position");
+                char pname[64];
+                mpris_short_name(targets[0], pname, sizeof(pname));
+                cJSON_AddStringToObject(root, "name", pname);
+                cJSON_AddNumberToObject(root, "position", (double)pos_us / 1000000.0);
+                emit_json(STDOUT_FILENO, root);
+                cJSON_Delete(root);
+            }
+        }
+        sd_bus_unref(bus);
+        return 0;
+    }
+
+    if (n == 0) {
+        emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+    } else {
+        for (int i = 0; i < n; i++)
+            run_action(bus, targets[i], cmd, arg);
+        if (n == 1) {
+            char pname[64];
+            mpris_short_name(targets[0], pname, sizeof(pname));
+            mpris_state_write(pname);
+        }
+    }
 
     sd_bus_unref(bus);
     return 0;
 }
 
-/* Public API */
+int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *args) {
+    sd_bus *bus = NULL;
+    MprisSelection empty = {0};
+    int r = sd_bus_open_user(&bus);
+    if (r < 0) {
+        fprintf(stderr, "nyq: sd_bus_open_user failed: %s\n", strerror(-r));
+        return -1;
+    }
+    if (!sel)
+        sel = &empty;
 
-int mpris_oneshot_status(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_STATUS, NULL);
-}
-int mpris_oneshot_play_pause(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_PLAY_PAUSE, NULL);
-}
-int mpris_oneshot_play(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_PLAY, NULL);
-}
-int mpris_oneshot_pause(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_PAUSE, NULL);
-}
-int mpris_oneshot_stop(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_STOP, NULL);
-}
-int mpris_oneshot_track_next(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_TRACK_NEXT, NULL);
-}
-int mpris_oneshot_track_prev(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_TRACK_PREV, NULL);
-}
-int mpris_oneshot_position(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_POSITION, NULL);
-}
-int mpris_oneshot_seek(const char *offset, const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_SEEK, offset);
-}
-int mpris_oneshot_seek_abs(const char *position, const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_SEEK_ABS, position);
-}
-int mpris_oneshot_vol_up(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_VOL_UP, NULL);
-}
-int mpris_oneshot_vol_down(const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_VOL_DOWN, NULL);
-}
-int mpris_oneshot_volume(const char *level, const char *name) {
-    if (level) {
-        char *end = NULL;
-        strtod(level, &end);
-        if (!end || *end != '\0') {
-            /* not a number: the argument was a player name */
-            if (!name)
-                name = level;
-            level = NULL;
+    char targets[MPRIS_MAX_TARGETS][128];
+    int n = select_targets(bus, sel, targets, MPRIS_MAX_TARGETS);
+    if (n == 0) {
+        emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
+        sd_bus_unref(bus);
+        return 0;
+    }
+
+    for (int t = 0; t < n; t++) {
+        cJSON *meta = fetch_metadata_json(bus, targets[t]);
+        if (!meta)
+            meta = cJSON_CreateObject();
+
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "metadata");
+        char pname[64];
+        mpris_short_name(targets[t], pname, sizeof(pname));
+        cJSON_AddStringToObject(root, "name", pname);
+
+        if (nargs > 0) {
+            cJSON *filtered = cJSON_CreateObject();
+            for (int i = 0; i < nargs; i++) {
+                cJSON *item = metadata_item(meta, args[i]);
+                if (item)
+                    cJSON_AddItemToObject(filtered, args[i], cJSON_Duplicate(item, true));
+            }
+            cJSON_AddItemToObject(root, "metadata", filtered);
+            cJSON_Delete(meta);
+        } else {
+            cJSON_AddItemToObject(root, "metadata", meta);
         }
-    }
-    return mpris_oneshot_run(name, MPRIS_CMD_VOLUME, level);
-}
-int mpris_oneshot_loop(const char *mode, const char *name) {
-    if (mode && strcasecmp(mode, "None") != 0 && strcasecmp(mode, "Track") != 0 &&
-        strcasecmp(mode, "Playlist") != 0) {
-        if (!name)
-            name = mode;
-        mode = NULL;
-    }
-    return mpris_oneshot_run(name, MPRIS_CMD_LOOP, mode);
-}
-int mpris_oneshot_shuffle(const char *mode, const char *name) {
-    if (mode && strcasecmp(mode, "on") != 0 && strcasecmp(mode, "off") != 0) {
-        if (!name)
-            name = mode;
-        mode = NULL;
-    }
-    return mpris_oneshot_run(name, MPRIS_CMD_SHUFFLE, mode);
-}
-int mpris_oneshot_open(const char *uri, const char *name) {
-    return mpris_oneshot_run(name, MPRIS_CMD_OPEN, uri);
-}
-/* Look up a metadata key, accepting the bare name ("album") as well as
- * the full form ("xesam:album"). */
-static cJSON *metadata_item(cJSON *meta, const char *key) {
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(meta, key);
-    if (item)
-        return item;
 
-    char full[128];
-    snprintf(full, sizeof(full), "xesam:%s", key);
-    item = cJSON_GetObjectItemCaseSensitive(meta, full);
-    if (item)
-        return item;
+        emit_json(STDOUT_FILENO, root);
+        cJSON_Delete(root);
+    }
 
-    snprintf(full, sizeof(full), "mpris:%s", key);
-    return cJSON_GetObjectItemCaseSensitive(meta, full);
+    sd_bus_unref(bus);
+    return 0;
 }
 
-int mpris_oneshot_metadata(int nargs, char *const *args) {
+int mpris_list_players(void) {
     sd_bus *bus = NULL;
     int r = sd_bus_open_user(&bus);
     if (r < 0) {
@@ -894,51 +951,74 @@ int mpris_oneshot_metadata(int nargs, char *const *args) {
         return -1;
     }
 
-    char busname[128] = {0};
-    int first_key = 0;
-    if (nargs > 0 && mpris_resolve_player(bus, args[0], busname, sizeof(busname)) == 0) {
-        first_key = 1;
-    } else {
-        char state_name[64] = {0};
-        mpris_state_read(state_name, sizeof(state_name));
-        if (mpris_resolve_player(bus, state_name[0] ? state_name : NULL, busname, sizeof(busname)) <
-            0)
-            busname[0] = '\0';
-    }
+    char names[MPRIS_MAX_TARGETS][128];
+    int n = list_names(bus, names, MPRIS_MAX_TARGETS);
 
-    if (!busname[0]) {
-        emit_player(STDOUT_FILENO, "player", "", "", "Stopped", 0.0);
-        sd_bus_unref(bus);
-        return 0;
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < n; i++) {
+        char pname[64];
+        mpris_short_name(names[i], pname, sizeof(pname));
+        cJSON_AddItemToArray(arr, cJSON_CreateString(pname));
     }
-
-    cJSON *meta = fetch_metadata_json(bus, busname);
-    if (!meta)
-        meta = cJSON_CreateObject();
 
     cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "metadata");
-    char shortname[64];
-    mpris_short_name(busname, shortname, sizeof(shortname));
-    cJSON_AddStringToObject(root, "name", shortname);
-
-    if (nargs > first_key) {
-        cJSON *filtered = cJSON_CreateObject();
-        for (int i = first_key; i < nargs; i++) {
-            cJSON *item = metadata_item(meta, args[i]);
-            if (item)
-                cJSON_AddItemToObject(filtered, args[i], cJSON_Duplicate(item, true));
-        }
-        cJSON_AddItemToObject(root, "metadata", filtered);
-        cJSON_Delete(meta);
-    } else {
-        cJSON_AddItemToObject(root, "metadata", meta);
-    }
-
+    cJSON_AddStringToObject(root, "type", "player-names");
+    cJSON_AddItemToObject(root, "players", arr);
     emit_json(STDOUT_FILENO, root);
     cJSON_Delete(root);
     sd_bus_unref(bus);
     return 0;
+}
+
+/* Public API */
+
+int mpris_oneshot_status(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_STATUS, NULL);
+}
+int mpris_oneshot_play_pause(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_PLAY_PAUSE, NULL);
+}
+int mpris_oneshot_play(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_PLAY, NULL);
+}
+int mpris_oneshot_pause(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_PAUSE, NULL);
+}
+int mpris_oneshot_stop(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_STOP, NULL);
+}
+int mpris_oneshot_track_next(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_TRACK_NEXT, NULL);
+}
+int mpris_oneshot_track_prev(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_TRACK_PREV, NULL);
+}
+int mpris_oneshot_position(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_POSITION, NULL);
+}
+int mpris_oneshot_seek(const MprisSelection *sel, const char *offset) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_SEEK, offset);
+}
+int mpris_oneshot_seek_abs(const MprisSelection *sel, const char *position) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_SEEK_ABS, position);
+}
+int mpris_oneshot_vol_up(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_VOL_UP, NULL);
+}
+int mpris_oneshot_vol_down(const MprisSelection *sel) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_VOL_DOWN, NULL);
+}
+int mpris_oneshot_volume(const MprisSelection *sel, const char *level) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_VOLUME, level);
+}
+int mpris_oneshot_loop(const MprisSelection *sel, const char *mode) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_LOOP, mode);
+}
+int mpris_oneshot_shuffle(const MprisSelection *sel, const char *mode) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_SHUFFLE, mode);
+}
+int mpris_oneshot_open(const MprisSelection *sel, const char *uri) {
+    return mpris_oneshot_run(sel, MPRIS_CMD_OPEN, uri);
 }
 int mpris_oneshot_cycle_next(void) {
     return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_NEXT, NULL);

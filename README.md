@@ -53,29 +53,34 @@ nyq sink prev      # cycle to previous sink
 
 ### Player commands
 
-`NAME` is an optional partial match against the player name (e.g. `spotify`,
-`brave`).
+Player commands accept selection options anywhere after `player`:
+
+- `--player=LIST` - comma-separated names, ordered; `%any` matches the rest
+- `--ignore-player=LIST` - exclude these players
+- `--all-players` - act on every selected player instead of just the first
+
+Without `--player`, the focused player (from `nyq.state`) is preferred, then
+any other player.
 
 ```bash
-nyq player status      [NAME]
-nyq player play-pause  [NAME]
-nyq player play        [NAME]
-nyq player pause       [NAME]
-nyq player stop        [NAME]
-nyq player position    [NAME]             # print position in seconds
-nyq player seek        OFFSET [NAME]      # relative seek, seconds (+/-)
-nyq player seek-abs    POSITION [NAME]    # absolute seek, seconds
-nyq player volume      [LEVEL|+DELTA|-DELTA] [NAME]
-nyq player loop        [None|Track|Playlist] [NAME]
-nyq player shuffle     [on|off] [NAME]
-nyq player open        URI [NAME]
-nyq player metadata    [NAME] [KEY...]
-nyq player vol-up      [NAME]
-nyq player vol-down    [NAME]
-nyq player next        [NAME]
-nyq player prev        [NAME]
-nyq player cycle-next          # switch active player forward
-nyq player cycle-prev          # switch active player backward
+nyq player list
+nyq player status
+nyq player status --player=spotify
+nyq player play-pause
+nyq player play-pause --ignore-player=chromium
+nyq player play-pause --player=vlc,%any
+nyq player play        # also: pause, stop
+nyq player next        # also: prev
+nyq player position
+nyq player seek        OFFSET      # relative seek, seconds (+/-)
+nyq player seek-abs    POSITION    # absolute seek, seconds
+nyq player volume      [LEVEL|+DELTA|-DELTA]
+nyq player vol-up      # also: vol-down
+nyq player loop        [None|Track|Playlist]
+nyq player shuffle     [on|off]
+nyq player open        URI
+nyq player metadata    [KEY...]
+nyq player cycle-next  # also: cycle-prev
 ```
 
 ## Event format

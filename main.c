@@ -8,25 +8,32 @@
 #include "sock.h"
 
 static void usage(void) {
-    fprintf(stderr, "usage: nyq <command> [args]\n"
-                    "\n"
-                    "  daemon\n"
-                    "  listen [--type sink|player] [--player NAME]\n"
-                    "\n"
-                    "  sink status|vol-up|vol-down|mute|next|prev\n"
-                    "\n"
-                    "  player status|play|pause|play-pause|stop|next|prev [NAME]\n"
-                    "  player position [NAME]\n"
-                    "  player seek|seek-abs OFFSET [NAME]\n"
-                    "  player volume [LEVEL|+/-DELTA] [NAME]\n"
-                    "  player vol-up|vol-down [NAME]\n"
-                    "  player loop [None|Track|Playlist] [NAME]\n"
-                    "  player shuffle [on|off] [NAME]\n"
-                    "  player open URI [NAME]\n"
-                    "  player metadata [NAME] [KEY...]\n"
-                    "  player cycle-next|cycle-prev\n"
-                    "\n"
-                    "NAME is an optional partial match against the player name.\n");
+    fprintf(stderr,
+            "usage: nyq <command> [args]\n"
+            "\n"
+            "  daemon\n"
+            "  listen [--type sink|player] [--player NAME]\n"
+            "\n"
+            "  sink status|vol-up|vol-down|mute|next|prev\n"
+            "\n"
+            "  player [--player=LIST] [--ignore-player=LIST] [--all-players] <verb> [args]\n"
+            "\n"
+            "  player verbs:\n"
+            "    list\n"
+            "    status\n"
+            "    play|pause|play-pause|stop\n"
+            "    next|prev\n"
+            "    position\n"
+            "    seek|seek-abs OFFSET\n"
+            "    volume [LEVEL|+/-DELTA]\n"
+            "    vol-up|vol-down\n"
+            "    loop [None|Track|Playlist]\n"
+            "    shuffle [on|off]\n"
+            "    open URI\n"
+            "    metadata [KEY...]\n"
+            "    cycle-next|cycle-prev\n"
+            "\n"
+            "LIST is a comma-separated player list; %%any matches the rest.\n");
 }
 
 static int cmd_listen(int argc, char *argv[]) {
@@ -74,49 +81,71 @@ static int cmd_sink(int argc, char *argv[]) {
 }
 
 static int cmd_player(int argc, char *argv[]) {
-    if (argc < 3) {
+    MprisSelection sel = {0};
+    char *rest[32];
+    int nrest = 0;
+
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--all-players") == 0) {
+            sel.all = true;
+        } else if (strncmp(a, "--player=", 9) == 0) {
+            sel.player = a + 9;
+        } else if (strcmp(a, "--player") == 0 && i + 1 < argc) {
+            sel.player = argv[++i];
+        } else if (strncmp(a, "--ignore-player=", 16) == 0) {
+            sel.ignore = a + 16;
+        } else if (strcmp(a, "--ignore-player") == 0 && i + 1 < argc) {
+            sel.ignore = argv[++i];
+        } else if (nrest < (int)(sizeof(rest) / sizeof(rest[0]))) {
+            rest[nrest++] = argv[i];
+        }
+    }
+
+    if (nrest == 0) {
         usage();
         return 1;
     }
 
-    const char *verb = argv[2];
-    const char *a1 = argc >= 4 ? argv[3] : NULL;
-    const char *a2 = argc >= 5 ? argv[4] : NULL;
+    const char *verb = rest[0];
+    const char *a1 = nrest >= 2 ? rest[1] : NULL;
 
+    if (strcmp(verb, "list") == 0)
+        return mpris_list_players();
     if (strcmp(verb, "status") == 0)
-        return mpris_oneshot_status(a1);
+        return mpris_oneshot_status(&sel);
     if (strcmp(verb, "play") == 0)
-        return mpris_oneshot_play(a1);
+        return mpris_oneshot_play(&sel);
     if (strcmp(verb, "pause") == 0)
-        return mpris_oneshot_pause(a1);
+        return mpris_oneshot_pause(&sel);
     if (strcmp(verb, "play-pause") == 0)
-        return mpris_oneshot_play_pause(a1);
+        return mpris_oneshot_play_pause(&sel);
     if (strcmp(verb, "stop") == 0)
-        return mpris_oneshot_stop(a1);
+        return mpris_oneshot_stop(&sel);
     if (strcmp(verb, "next") == 0)
-        return mpris_oneshot_track_next(a1);
+        return mpris_oneshot_track_next(&sel);
     if (strcmp(verb, "prev") == 0)
-        return mpris_oneshot_track_prev(a1);
+        return mpris_oneshot_track_prev(&sel);
     if (strcmp(verb, "position") == 0)
-        return mpris_oneshot_position(a1);
+        return mpris_oneshot_position(&sel);
     if (strcmp(verb, "seek") == 0)
-        return mpris_oneshot_seek(a1, a2);
+        return mpris_oneshot_seek(&sel, a1);
     if (strcmp(verb, "seek-abs") == 0)
-        return mpris_oneshot_seek_abs(a1, a2);
+        return mpris_oneshot_seek_abs(&sel, a1);
     if (strcmp(verb, "volume") == 0)
-        return mpris_oneshot_volume(a1, a2);
+        return mpris_oneshot_volume(&sel, a1);
     if (strcmp(verb, "vol-up") == 0)
-        return mpris_oneshot_vol_up(a1);
+        return mpris_oneshot_vol_up(&sel);
     if (strcmp(verb, "vol-down") == 0)
-        return mpris_oneshot_vol_down(a1);
+        return mpris_oneshot_vol_down(&sel);
     if (strcmp(verb, "loop") == 0)
-        return mpris_oneshot_loop(a1, a2);
+        return mpris_oneshot_loop(&sel, a1);
     if (strcmp(verb, "shuffle") == 0)
-        return mpris_oneshot_shuffle(a1, a2);
+        return mpris_oneshot_shuffle(&sel, a1);
     if (strcmp(verb, "open") == 0)
-        return mpris_oneshot_open(a1, a2);
+        return mpris_oneshot_open(&sel, a1);
     if (strcmp(verb, "metadata") == 0)
-        return mpris_oneshot_metadata(argc - 3, argv + 3);
+        return mpris_oneshot_metadata(&sel, nrest - 1, rest + 1);
     if (strcmp(verb, "cycle-next") == 0)
         return mpris_oneshot_cycle_next();
     if (strcmp(verb, "cycle-prev") == 0)
