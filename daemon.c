@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <signal.h>
 #include <pthread.h>
+#include <poll.h>
+#include <time.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -1151,8 +1153,9 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
     if (!sender)
         return 0;
 
-    const char *iface;
-    sd_bus_message_read(m, "s", &iface);
+    const char *iface = NULL;
+    if (sd_bus_message_read(m, "s", &iface) < 0)
+        return 0;
     if (strcmp(iface, MPRIS_PLAYER_IF) != 0)
         return 0;
 
@@ -1194,8 +1197,9 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
     BusDaemon *b = userdata;
     (void)err;
 
-    const char *name, *old_owner, *new_owner;
-    sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner);
+    const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+    if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0)
+        return 0;
 
     if (strncmp(name, MPRIS_PREFIX, strlen(MPRIS_PREFIX)) != 0)
         return 0;
@@ -1249,8 +1253,9 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
 static int on_player_switched(sd_bus_message *m, void *userdata, sd_bus_error *err) {
     BusDaemon *b = userdata;
     (void)err;
-    const char *name;
-    sd_bus_message_read(m, "s", &name);
+    const char *name = NULL;
+    if (sd_bus_message_read(m, "s", &name) < 0)
+        return 0;
 
     pthread_mutex_lock(&g_bus_lock);
     if (!name || !name[0] || strcmp(name, b->focused_player) == 0) {
@@ -1379,6 +1384,33 @@ static bool queue_client_json(SockClient *client, cJSON *root) {
     return sock_client_queue(client, line) >= 0;
 }
 
+static void bus_epoll_update(int epfd, int fd, sd_bus *bus) {
+    struct epoll_event ev = {0};
+    int events = sd_bus_get_events(bus);
+
+    ev.events = EPOLLIN;
+    if (events > 0 && (events & POLLOUT))
+        ev.events |= EPOLLOUT;
+    ev.data.fd = fd;
+    epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);
+}
+
+/* Milliseconds until the bus timeout, -1 for none. */
+static int bus_timeout_ms(sd_bus *bus) {
+    uint64_t timeout;
+    if (sd_bus_get_timeout(bus, &timeout) < 0 || timeout == UINT64_MAX)
+        return -1;
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+    if (timeout <= now)
+        return 0;
+
+    uint64_t ms = (timeout - now) / 1000u + 1;
+    return ms > INT32_MAX ? INT32_MAX : (int)ms;
+}
+
 /* Main daemon loop */
 
 int daemon_run(void) {
@@ -1435,7 +1467,6 @@ int daemon_run(void) {
     pw.registry = pw_core_get_registry(pw.core, PW_VERSION_REGISTRY, 0);
     pw_registry_add_listener(pw.registry, &pw.registry_listener, &registry_events_daemon, &pw);
     pw_thread_loop_unlock(pw.loop);
-    pw_thread_loop_start(pw.loop);
 
     /* D-Bus */
     pthread_mutex_lock(&g_bus_lock);
@@ -1448,15 +1479,31 @@ int daemon_run(void) {
         goto err;
     }
 
-    sd_bus_match_signal(bus.bus, &bus.props_slot, NULL, MPRIS_PATH,
-                        "org.freedesktop.DBus.Properties", "PropertiesChanged",
-                        on_properties_changed, &bus);
-    sd_bus_match_signal(bus.bus, &bus.name_slot, DBUS_NAME, DBUS_PATH, DBUS_NAME,
-                        "NameOwnerChanged", on_name_owner_changed, &bus);
-    sd_bus_match_signal(bus.bus, &bus.switch_slot, NULL, "/org/nyq/player", "org.nyq",
-                        "PlayerSwitched", on_player_switched, &bus);
+    r = sd_bus_match_signal(bus.bus, &bus.props_slot, NULL, MPRIS_PATH,
+                            "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                            on_properties_changed, &bus);
+    if (r < 0) {
+        log_err("sd_bus_match_signal PropertiesChanged: %s", strerror(-r));
+        goto err;
+    }
+    r = sd_bus_match_signal(bus.bus, &bus.name_slot, DBUS_NAME, DBUS_PATH, DBUS_NAME,
+                            "NameOwnerChanged", on_name_owner_changed, &bus);
+    if (r < 0) {
+        log_err("sd_bus_match_signal NameOwnerChanged: %s", strerror(-r));
+        goto err;
+    }
+    r = sd_bus_match_signal(bus.bus, &bus.switch_slot, NULL, "/org/nyq/player", "org.nyq",
+                            "PlayerSwitched", on_player_switched, &bus);
+    if (r < 0) {
+        log_err("sd_bus_match_signal PlayerSwitched: %s", strerror(-r));
+        goto err;
+    }
 
     bus_discover_players(&bus);
+
+    /* Start the PipeWire thread only after the startup D-Bus round-trips,
+     * so they cannot run while this thread holds g_bus_lock. */
+    pw_thread_loop_start(pw.loop);
 
     /* Socket */
     server_fd = sock_server_init();
@@ -1482,6 +1529,7 @@ int daemon_run(void) {
     ev.events = EPOLLIN;
     ev.data.fd = bus_fd;
     epoll_ctl(epfd, EPOLL_CTL_ADD, bus_fd, &ev);
+    bus_epoll_update(epfd, bus_fd, bus.bus);
 
     ev.events = EPOLLIN;
     ev.data.fd = server_fd;
@@ -1504,11 +1552,19 @@ int daemon_run(void) {
 
     struct epoll_event events[16];
     while (g_running) {
-        int n = epoll_wait(epfd, events, 16, -1);
+        int n = epoll_wait(epfd, events, 16, bus_timeout_ms(bus.bus));
         if (n < 0) {
             if (errno == EINTR)
                 continue;
             break;
+        }
+
+        if (n == 0) {
+            /* sd-bus timeout expired */
+            while (sd_bus_process(bus.bus, NULL) > 0) {
+            }
+            bus_epoll_update(epfd, bus_fd, bus.bus);
+            continue;
         }
 
         for (int i = 0; i < n; i++) {
@@ -1527,6 +1583,7 @@ int daemon_run(void) {
             } else if (fd == bus_fd) {
                 while (sd_bus_process(bus.bus, NULL) > 0) {
                 }
+                bus_epoll_update(epfd, bus_fd, bus.bus);
 
             } else if (fd == sigfd) {
                 struct signalfd_siginfo info;
