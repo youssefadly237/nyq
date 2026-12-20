@@ -10,9 +10,15 @@
 /* write() has warn_unused_result, (void) cast does not suppress it on gcc.
  * This wrapper silences it for best-effort fire-and-forget writes. */
 static void write_all(int fd, const char *buf, int n) {
-    if (n > 0) {
-        int r = write(fd, buf, (size_t)n);
-        (void)r;
+    while (n > 0) {
+        ssize_t w = write(fd, buf, (size_t)n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        buf += w;
+        n -= (int)w;
     }
 }
 

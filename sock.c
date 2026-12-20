@@ -19,9 +19,15 @@ static int lock_fd = -1;
 /* Socket path */
 
 static const char *runtime_dir(void) {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (!runtime)
-        fprintf(stderr, "nyq: XDG_RUNTIME_DIR not set\n");
+    static const char *runtime;
+    static bool checked;
+
+    if (!checked) {
+        checked = true;
+        runtime = getenv("XDG_RUNTIME_DIR");
+        if (!runtime)
+            fprintf(stderr, "nyq: XDG_RUNTIME_DIR not set\n");
+    }
     return runtime;
 }
 
@@ -227,7 +233,7 @@ int sock_client_connect(void) {
     if (!path)
         return -1;
 
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         perror("nyq: socket");
         return -1;
