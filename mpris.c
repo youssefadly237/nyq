@@ -24,22 +24,28 @@ const char *mpris_state_path(void) {
         return path;
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (!runtime)
-        runtime = "/tmp";
+        return NULL;
     snprintf(path, sizeof(path), "%s/nyq.state", runtime);
     return path;
 }
 
-static void state_write(const char *player_name) {
-    FILE *f = fopen(mpris_state_path(), "w");
+void mpris_state_write(const char *player_name) {
+    const char *path = mpris_state_path();
+    if (!path)
+        return;
+    FILE *f = fopen(path, "w");
     if (!f)
         return;
-    fprintf(f, "%s\n", player_name);
+    fprintf(f, "%s\n", player_name ? player_name : "");
     fclose(f);
 }
 
-static void state_read(char *buf, int len) {
+void mpris_state_read(char *buf, int len) {
     buf[0] = '\0';
-    FILE *f = fopen(mpris_state_path(), "r");
+    const char *path = mpris_state_path();
+    if (!path)
+        return;
+    FILE *f = fopen(path, "r");
     if (!f)
         return;
     if (fgets(buf, len, f)) {
@@ -310,7 +316,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
 
         /* find current in state file */
         char cur[64] = {0};
-        state_read(cur, sizeof(cur));
+        mpris_state_read(cur, sizeof(cur));
 
         int cur_idx = 0;
         for (int i = 0; i < n; i++) {
@@ -323,7 +329,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
         int dir = (cmd == MPRIS_CMD_CYCLE_NEXT) ? +1 : -1;
         int next_idx = (cur_idx + dir + n) % n;
 
-        state_write(players[next_idx].shortname);
+        mpris_state_write(players[next_idx].shortname);
         emit_state(bus, players[next_idx].busname, players[next_idx].shortname);
         {
             sd_bus_message *m = NULL;
@@ -344,7 +350,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
         int n = list_active_players(bus, players, 16);
 
         char focused[64] = {0};
-        state_read(focused, sizeof(focused));
+        mpris_state_read(focused, sizeof(focused));
 
         cJSON *arr = cJSON_CreateArray();
         for (int i = 0; i < n; i++) {
@@ -372,7 +378,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
     /* for named commands, check state file if no name given */
     char state_name[64] = {0};
     if (!name) {
-        state_read(state_name, sizeof(state_name));
+        mpris_state_read(state_name, sizeof(state_name));
         if (state_name[0])
             name = state_name;
     }
@@ -428,7 +434,7 @@ static int mpris_oneshot_run(const char *name, MprisCmd cmd) {
     }
 
     /* update state file with resolved player */
-    state_write(pname);
+    mpris_state_write(pname);
     emit_state(bus, busname, pname);
 
     sd_bus_unref(bus);

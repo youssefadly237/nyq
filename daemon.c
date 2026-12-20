@@ -955,12 +955,7 @@ static void bus_emit_player(BusDaemon *b, PlayerState *p);
 
 static void emit_player_switch(BusDaemon *b, const char *name) {
     s_copy(b->focused_player, sizeof(b->focused_player), name ? name : "");
-    const char *path = mpris_state_path();
-    FILE *f = fopen(path, "w");
-    if (f) {
-        fprintf(f, "%s\n", name ? name : "");
-        fclose(f);
-    }
+    mpris_state_write(name ? name : "");
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "player-switch");
     cJSON_AddStringToObject(root, "name", name ? name : "");
@@ -970,9 +965,7 @@ static void emit_player_switch(BusDaemon *b, const char *name) {
 static void emit_player_and_switch(BusDaemon *b, const char *name) {
     if (!name) {
         b->focused_player[0] = '\0';
-        FILE *f = fopen(mpris_state_path(), "w");
-        if (f)
-            fclose(f);
+        mpris_state_write("");
         return;
     }
     emit_player_switch(b, name);
@@ -993,9 +986,7 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
             b->players[i] = b->players[--b->n_players];
             if (b->n_players == 0) {
                 b->focused_player[0] = '\0';
-                FILE *f = fopen(mpris_state_path(), "w");
-                if (f)
-                    fclose(f);
+                mpris_state_write("");
             } else if (was_focused) {
                 emit_player_and_switch(b, b->players[0].shortname);
             }
@@ -1320,19 +1311,13 @@ static void bus_discover_players(BusDaemon *b) {
     sd_bus_message_unref(reply);
 
     /* restore the focused player written by the CLI */
-    FILE *f = fopen(mpris_state_path(), "r");
-    if (f) {
-        char line[64] = {0};
-        if (fgets(line, sizeof(line), f)) {
-            line[strcspn(line, "\n")] = '\0';
-            for (int i = 0; i < b->n_players; i++) {
-                if (strcmp(b->players[i].shortname, line) == 0) {
-                    snprintf(b->focused_player, sizeof(b->focused_player), "%s", line);
-                    break;
-                }
-            }
+    char saved[64] = {0};
+    mpris_state_read(saved, sizeof(saved));
+    for (int i = 0; i < b->n_players && saved[0]; i++) {
+        if (strcmp(b->players[i].shortname, saved) == 0) {
+            snprintf(b->focused_player, sizeof(b->focused_player), "%s", saved);
+            break;
         }
-        fclose(f);
     }
 
     if (b->n_players > 0 && !b->focused_player[0]) {
