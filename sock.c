@@ -246,25 +246,20 @@ void sock_broadcast_snapshot(SockClient *clients, int *n_clients, const char *js
 int sock_client_connect(void) {
     const char *path = sock_path();
     if (!path)
-        return -1;
+        return -EINVAL;
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        perror("nyq: socket");
-        return -1;
-    }
+    if (fd < 0)
+        return -errno;
 
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr,
-                "nyq: cannot connect to daemon at %s: %s\n"
-                "nyq: is 'nyq daemon' running?\n",
-                path, strerror(errno));
+        int err = errno;
         close(fd);
-        return -1;
+        return -err;
     }
 
     return fd;

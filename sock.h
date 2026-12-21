@@ -58,7 +58,7 @@ void sock_broadcast_snapshot(SockClient *clients, int *n_clients, const char *js
 /* Client side (used by nyq listen)                                     */
 /* ------------------------------------------------------------------ */
 
-/* Connect to the daemon socket. Returns fd on success, -1 on error. */
+/* Connect to the daemon socket. Returns fd on success or -errno. */
 int sock_client_connect(void);
 
 /* Read and print lines from the socket, filtering by type if non-NULL.

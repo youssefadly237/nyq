@@ -1,5 +1,7 @@
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "pw.h"
@@ -12,7 +14,7 @@ static void usage(void) {
             "usage: nyq <command> [args]\n"
             "\n"
             "  daemon\n"
-            "  listen [--type sink|player] [--player NAME] [--snapshot]\n"
+            "  listen [--type sink|player] [--player NAME] [--snapshot] [--reconnect]\n"
             "\n"
             "  sink status|vol-up|vol-down|mute|next|prev\n"
             "\n"
@@ -37,10 +39,16 @@ static void usage(void) {
             "LIST is a comma-separated player list; %%any matches the rest.\n");
 }
 
+static void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000};
+    nanosleep(&ts, NULL);
+}
+
 static int cmd_listen(int argc, char *argv[]) {
     const char *type_filter = NULL;
     const char *player_filter = NULL;
     bool snapshot = false;
+    bool reconnect = false;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--type") == 0 && i + 1 < argc)
@@ -53,15 +61,36 @@ static int cmd_listen(int argc, char *argv[]) {
             player_filter = argv[i] + 9;
         else if (strcmp(argv[i], "--snapshot") == 0)
             snapshot = true;
+        else if (strcmp(argv[i], "--reconnect") == 0)
+            reconnect = true;
     }
 
-    int fd = sock_client_connect();
-    if (fd < 0)
-        return 1;
+    while (1) {
+        int fd = sock_client_connect();
+        if (fd < 0) {
+            int err = -fd;
+            if (!reconnect) {
+                if (err != EINVAL)
+                    fprintf(stderr,
+                            "nyq: cannot connect to daemon: %s\n"
+                            "nyq: is 'nyq daemon' running?\n",
+                            strerror(err));
+                return 1;
+            }
+            /* only transient failures are worth retrying */
+            if (err != ECONNREFUSED && err != ENOENT && err != EAGAIN && err != EINTR)
+                return 1;
+            sleep_ms(1000);
+            continue;
+        }
 
-    sock_client_listen(fd, type_filter, player_filter, snapshot);
-    close(fd);
-    return 0;
+        sock_client_listen(fd, type_filter, player_filter, snapshot);
+        close(fd);
+
+        if (!reconnect)
+            return 0;
+        sleep_ms(500);
+    }
 }
 
 static int cmd_sink(int argc, char *argv[]) {
