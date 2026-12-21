@@ -53,7 +53,7 @@
 
 typedef struct {
     char *json;
-    char type[24];
+    char kind[32];
     bool internal;
 } Event;
 
@@ -66,12 +66,12 @@ typedef struct {
 static EventQueue eq = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 /* Takes ownership of json. */
-static void eq_push(char *json, const char *type, bool internal) {
+static void eq_push(char *json, const char *kind, bool internal) {
     pthread_mutex_lock(&eq.lock);
     int next = (eq.tail + 1) % EVENT_QUEUE_SIZE;
     if (next != eq.head) {
         eq.items[eq.tail].json = json;
-        s_copy(eq.items[eq.tail].type, sizeof(eq.items[eq.tail].type), type ? type : "");
+        s_copy(eq.items[eq.tail].kind, sizeof(eq.items[eq.tail].kind), kind ? kind : "");
         eq.items[eq.tail].internal = internal;
         json = NULL;
         eq.tail = next;
@@ -102,20 +102,81 @@ static bool eq_pop(Event *ev) {
     return true;
 }
 
+/* Every kind we put on the wire. The eww scripts match these strings. */
+enum EventKind {
+    KIND_SNAPSHOT,
+    KIND_LINK,
+    KIND_SINK,
+    KIND_SINK_ADDED,
+    KIND_SINK_REMOVED,
+    KIND_SINK_VOLUME,
+    KIND_SINK_MUTE,
+    KIND_DEFAULT_SINK,
+    KIND_STREAM_ADDED,
+    KIND_STREAM_REMOVED,
+    KIND_STREAM_MOVED,
+    KIND_STREAM_SWITCH,
+    KIND_PLAYER,
+    KIND_PLAYER_ADDED,
+    KIND_PLAYER_REMOVED,
+    KIND_PLAYER_SWITCH,
+    KIND_SONG_CHANGE,
+    KIND_PLAYER_STATUS,
+    KIND_PLAYER_VOLUME,
+    KIND_PLAYER_MUTE,
+    KIND_PLAYER_LOOP,
+    KIND_PLAYER_SHUFFLE,
+    KIND_PLAYER_POSITION,
+    KIND_MAX
+};
+
+static const char *const event_kind_names[KIND_MAX] = {
+    [KIND_SNAPSHOT] = "snapshot",
+    [KIND_LINK] = "link",
+    [KIND_SINK] = "sink",
+    [KIND_SINK_ADDED] = "sink-added",
+    [KIND_SINK_REMOVED] = "sink-removed",
+    [KIND_SINK_VOLUME] = "sink-volume",
+    [KIND_SINK_MUTE] = "sink-mute",
+    [KIND_DEFAULT_SINK] = "default-sink",
+    [KIND_STREAM_ADDED] = "stream-added",
+    [KIND_STREAM_REMOVED] = "stream-removed",
+    [KIND_STREAM_MOVED] = "stream-moved",
+    [KIND_STREAM_SWITCH] = "stream-switch",
+    [KIND_PLAYER] = "player",
+    [KIND_PLAYER_ADDED] = "player-added",
+    [KIND_PLAYER_REMOVED] = "player-removed",
+    [KIND_PLAYER_SWITCH] = "player-switch",
+    [KIND_SONG_CHANGE] = "song-change",
+    [KIND_PLAYER_STATUS] = "player-status",
+    [KIND_PLAYER_VOLUME] = "player-volume",
+    [KIND_PLAYER_MUTE] = "player-mute",
+    [KIND_PLAYER_LOOP] = "player-loop",
+    [KIND_PLAYER_SHUFFLE] = "player-shuffle",
+    [KIND_PLAYER_POSITION] = "player-position",
+};
+
+static const char *kind_name(enum EventKind kind) {
+    const char *name = kind < KIND_MAX ? event_kind_names[kind] : NULL;
+    return name ? name : "unknown";
+}
+
 /* JSON helpers using cJSON */
 
 /* Serialize a cJSON object to a newline-terminated string and push
  * it onto the event queue. Frees root. */
 static void eq_push_json_ex(cJSON *root, bool internal) {
-    cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
-    char type_name[24] = "";
-    if (cJSON_IsString(type) && type->valuestring)
-        s_copy(type_name, sizeof(type_name), type->valuestring);
+    cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
+    if (!cJSON_IsString(kind))
+        kind = cJSON_GetObjectItemCaseSensitive(root, "type");
+    char kind_name[32] = "";
+    if (cJSON_IsString(kind) && kind->valuestring)
+        s_copy(kind_name, sizeof(kind_name), kind->valuestring);
 
     char *line = json_line(root);
     cJSON_Delete(root);
     if (line)
-        eq_push(line, type_name, internal);
+        eq_push(line, kind_name, internal);
 }
 
 static void eq_push_json(cJSON *root) {
@@ -123,13 +184,14 @@ static void eq_push_json(cJSON *root) {
 }
 
 /* Event that only refreshes snapshot clients (e.g. link changes). */
-static void eq_push_internal(const char *type) {
-    eq_push(NULL, type, true);
+static void eq_push_internal(enum EventKind kind) {
+    eq_push(NULL, kind_name(kind), true);
 }
 
 static void push_sink_switch_event(const char *name) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "sink-switch");
+    cJSON_AddStringToObject(root, "kind", kind_name(KIND_DEFAULT_SINK));
     cJSON_AddStringToObject(root, "name", name);
     eq_push_json(root);
 }
@@ -141,8 +203,25 @@ static cJSON *player_to_json(const MprisPlayer *p) {
     return root;
 }
 
-static void push_player_event(const MprisPlayer *p) {
-    eq_push_json(player_to_json(p));
+static void push_player_event(const MprisPlayer *p, enum EventKind kind) {
+    cJSON *root = player_to_json(p);
+    cJSON_AddStringToObject(root, "kind", kind_name(kind));
+    eq_push_json(root);
+}
+
+/* Most significant MPRIS change between two states. */
+static enum EventKind player_change_kind(const MprisPlayer *before, const MprisPlayer *after) {
+    if (strcmp(before->trackid, after->trackid) != 0 || strcmp(before->title, after->title) != 0)
+        return KIND_SONG_CHANGE;
+    if (strcmp(before->status, after->status) != 0)
+        return KIND_PLAYER_STATUS;
+    if (before->volume != after->volume)
+        return KIND_PLAYER_VOLUME;
+    if (strcmp(before->loop_status, after->loop_status) != 0)
+        return KIND_PLAYER_LOOP;
+    if (before->shuffle != after->shuffle)
+        return KIND_PLAYER_SHUFFLE;
+    return KIND_PLAYER;
 }
 
 /* Replace MPRIS-owned state from src, keeping stream-owned state in dst.
@@ -168,6 +247,11 @@ typedef struct {
     char process_binary[128];
 } DaemonPwClient;
 
+enum NodeChange {
+    NODE_CHANGE_VOLUME,
+    NODE_CHANGE_MUTE,
+};
+
 /* Fields shared by every tracked node */
 typedef struct {
     uint32_t id;
@@ -178,6 +262,7 @@ typedef struct {
     bool muted;
     uint32_t n_channels;
     bool subscribed;
+    enum NodeChange change; /* set before emit */
     void (*emit)(void *self);
 } DaemonNode;
 
@@ -201,6 +286,7 @@ typedef struct {
     char node_name[256];
     char title[256];
     char artist[256];
+    char last_sink[256];
 } DaemonStream;
 
 static cJSON *sink_to_json(const DaemonSink *sink, bool is_default) {
@@ -216,8 +302,10 @@ static cJSON *sink_to_json(const DaemonSink *sink, bool is_default) {
     return root;
 }
 
-static void push_sink_event(const DaemonSink *sink, bool is_default) {
-    eq_push_json(sink_to_json(sink, is_default));
+static void push_sink_event(const DaemonSink *sink, bool is_default, enum EventKind kind) {
+    cJSON *root = sink_to_json(sink, is_default);
+    cJSON_AddStringToObject(root, "kind", kind_name(kind));
+    eq_push_json(root);
 }
 
 static cJSON *stream_to_json(const DaemonStream *stream, const char *event) {
@@ -232,8 +320,11 @@ static cJSON *stream_to_json(const DaemonStream *stream, const char *event) {
     return root;
 }
 
-static void push_stream_event(const DaemonStream *stream, const char *event) {
-    eq_push_json(stream_to_json(stream, event));
+static void push_stream_event(const DaemonStream *stream, enum EventKind kind) {
+    const char *event = kind == KIND_STREAM_ADDED ? "added" : "removed";
+    cJSON *root = stream_to_json(stream, event);
+    cJSON_AddStringToObject(root, "kind", kind_name(kind));
+    eq_push_json(root);
 }
 
 typedef struct {
@@ -269,7 +360,8 @@ static PwDaemon *g_pw = NULL;
 static void pw_bind_sink_device(PwDaemon *d, DaemonSink *sink);
 static void pw_subscribe_sink(DaemonSink *sink);
 static void pw_subscribe_stream(DaemonStream *stream);
-static void push_stream_player_event(DaemonStream *stream, double volume, bool muted);
+static void push_stream_player_event(DaemonStream *stream, double volume, bool muted,
+                                     enum NodeChange change);
 
 static void notify_main_thread(int fd) {
     char b = WAKEUP_BYTE;
@@ -389,11 +481,16 @@ static void on_node_param_daemon(void *data, int seq, uint32_t id, uint32_t inde
     if (new_level == obj->level && muted == obj->muted && obj->n_channels == new_channels)
         return;
 
+    /* the first Props is the node's initial state, already announced by
+     * sink-added/stream-added - not reported as a change */
+    bool initial = obj->n_channels == 0;
+
+    obj->change = muted != obj->muted ? NODE_CHANGE_MUTE : NODE_CHANGE_VOLUME;
     obj->level = new_level;
     obj->muted = muted;
     obj->n_channels = new_channels;
 
-    if (!g_pw || !obj->emit)
+    if (initial || !g_pw || !obj->emit)
         return;
 
     obj->emit(obj);
@@ -409,7 +506,7 @@ static void on_sink_info_daemon(void *data, const struct pw_node_info *info) {
         snprintf(sink->nick, sizeof(sink->nick), "%s", n);
         if (g_pw) {
             bool def = strcmp(sink->name, g_pw->default_name) == 0;
-            push_sink_event(sink, def);
+            push_sink_event(sink, def, KIND_SINK);
             notify_main_thread(g_pw->wakeup_fd);
         }
     }
@@ -426,12 +523,14 @@ static const struct pw_node_events node_events_daemon = {
 static void sink_emit(void *self) {
     DaemonSink *sink = self;
     bool is_default = strcmp(sink->name, g_pw->default_name) == 0;
-    push_sink_event(sink, is_default);
+    enum EventKind kind = sink->base.change == NODE_CHANGE_MUTE ? KIND_SINK_MUTE : KIND_SINK_VOLUME;
+    push_sink_event(sink, is_default, kind);
 }
 
 static void stream_emit(void *self) {
     DaemonStream *stream = self;
-    push_stream_player_event(stream, (double)stream->base.level, stream->base.muted);
+    push_stream_player_event(stream, (double)stream->base.level, stream->base.muted,
+                             stream->base.change);
 }
 
 /* Re-run name resolution whenever PipeWire delivers updated node props.
@@ -475,7 +574,7 @@ static int on_metadata_property_daemon(void *data, uint32_t subject, const char 
         if (d->sinks[i].base.id == 0)
             continue;
         if (strcmp(d->sinks[i].name, new_name) == 0) {
-            push_sink_event(&d->sinks[i], true);
+            push_sink_event(&d->sinks[i], true, KIND_DEFAULT_SINK);
             break;
         }
     }
@@ -587,8 +686,36 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
     }
 
     if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
-        if (pw_link_map_add(&d->links, id, props))
-            eq_push_internal("link");
+        if (pw_link_map_add(&d->links, id, props)) {
+            const char *out_str = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
+            const char *in_str = spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE);
+            uint32_t out_node = out_str ? (uint32_t)strtoul(out_str, NULL, 10) : 0;
+            uint32_t in_node = in_str ? (uint32_t)strtoul(in_str, NULL, 10) : 0;
+
+            DaemonStream *st = NULL;
+            for (int i = 0; i < d->n_streams; i++)
+                if (d->streams[i].base.id == out_node) {
+                    st = &d->streams[i];
+                    break;
+                }
+            DaemonSink *sk = NULL;
+            for (int i = 0; i < d->n_sinks; i++)
+                if (d->sinks[i].base.id == in_node) {
+                    sk = &d->sinks[i];
+                    break;
+                }
+
+            if (st && sk) {
+                if (st->last_sink[0] && strcmp(st->last_sink, sk->name) != 0) {
+                    cJSON *root = stream_to_json(st, "moved");
+                    cJSON_AddStringToObject(root, "kind", kind_name(KIND_STREAM_MOVED));
+                    cJSON_AddStringToObject(root, "sink", sk->nick[0] ? sk->nick : sk->name);
+                    eq_push_json(root);
+                }
+                s_copy(st->last_sink, sizeof(st->last_sink), sk->name);
+            }
+            eq_push_internal(KIND_LINK);
+        }
         return;
     }
 
@@ -661,7 +788,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
             }
 
             pw_subscribe_stream(stream);
-            push_stream_event(stream, "added");
+            push_stream_event(stream, KIND_STREAM_ADDED);
             notify_main_thread(d->wakeup_fd);
             return;
         }
@@ -716,6 +843,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         if (sink->nick[0])
             cJSON_AddStringToObject(root, "nick", sink->nick);
         cJSON_AddStringToObject(root, "event", "added");
+        cJSON_AddStringToObject(root, "kind", kind_name(KIND_SINK_ADDED));
         cJSON_AddBoolToObject(root, "default", is_def);
         eq_push_json(root);
         notify_main_thread(d->wakeup_fd);
@@ -733,6 +861,7 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
             if (d->sinks[i].nick[0])
                 cJSON_AddStringToObject(root, "nick", d->sinks[i].nick);
             cJSON_AddStringToObject(root, "event", "removed");
+            cJSON_AddStringToObject(root, "kind", kind_name(KIND_SINK_REMOVED));
             eq_push_json(root);
             notify_main_thread(d->wakeup_fd);
 
@@ -749,7 +878,7 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
 
     for (int i = 0; i < d->n_streams; i++) {
         if (d->streams[i].base.id == id) {
-            push_stream_event(&d->streams[i], "removed");
+            push_stream_event(&d->streams[i], KIND_STREAM_REMOVED);
             d->streams[i].base.id = 0;
             notify_main_thread(d->wakeup_fd);
             if (d->streams[i].base.node)
@@ -765,7 +894,7 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
     }
 
     if (pw_link_map_remove(&d->links, id))
-        eq_push_internal("link");
+        eq_push_internal(KIND_LINK);
 
     for (int i = 0; i < d->n_pw_clients; i++) {
         if (d->clients[i].id == id) {
@@ -836,7 +965,8 @@ static MprisPlayer *bus_find_by_name(BusDaemon *b, const char *name) {
  * then falls back to name matching, copies whatever metadata we already
  * have, and marks needs_fetch if the title is still empty so the main
  * thread can do a proper D-Bus round-trip. */
-static void push_stream_player_event(DaemonStream *stream, double volume, bool muted) {
+static void push_stream_player_event(DaemonStream *stream, double volume, bool muted,
+                                     enum NodeChange change) {
     MprisPlayer event = {0};
 
     s_copy(event.shortname, sizeof(event.shortname), stream->name[0] ? stream->name : "player");
@@ -878,7 +1008,7 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
     }
     pthread_mutex_unlock(&g_bus_lock);
 
-    push_player_event(&event);
+    push_player_event(&event, change == NODE_CHANGE_MUTE ? KIND_PLAYER_MUTE : KIND_PLAYER_VOLUME);
 }
 
 static MprisPlayer *bus_add_player(BusDaemon *b, const char *busname) {
@@ -892,18 +1022,19 @@ static MprisPlayer *bus_add_player(BusDaemon *b, const char *busname) {
     return p;
 }
 
-static void bus_emit_player(BusDaemon *b, MprisPlayer *p);
+static void bus_emit_player(BusDaemon *b, MprisPlayer *p, enum EventKind kind);
 
 static void emit_player_switch(BusDaemon *b, const char *name) {
     s_copy(b->focused_player, sizeof(b->focused_player), name ? name : "");
     mpris_state_write(name ? name : "");
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "player-switch");
+    cJSON_AddStringToObject(root, "kind", kind_name(KIND_PLAYER_SWITCH));
     cJSON_AddStringToObject(root, "name", name ? name : "");
     eq_push_json(root);
 }
 
-static void emit_player_and_switch(BusDaemon *b, const char *name) {
+static void emit_player_and_switch(BusDaemon *b, const char *name, enum EventKind kind) {
     if (!name) {
         b->focused_player[0] = '\0';
         mpris_state_write("");
@@ -912,7 +1043,7 @@ static void emit_player_and_switch(BusDaemon *b, const char *name) {
     emit_player_switch(b, name);
     MprisPlayer *p = bus_find_by_name(b, name);
     if (p) {
-        bus_emit_player(b, p);
+        bus_emit_player(b, p, kind);
     } else {
         notify_main_thread(b->wakeup_fd);
     }
@@ -926,13 +1057,13 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
             MprisPlayer gone = {0};
             s_copy(gone.shortname, sizeof(gone.shortname), b->players[i].shortname);
             s_copy(gone.status, sizeof(gone.status), "Stopped");
-            push_player_event(&gone);
+            push_player_event(&gone, KIND_PLAYER_REMOVED);
             b->players[i] = b->players[--b->n_players];
             if (b->n_players == 0) {
                 b->focused_player[0] = '\0';
                 mpris_state_write("");
             } else if (was_focused) {
-                emit_player_and_switch(b, b->players[0].shortname);
+                emit_player_and_switch(b, b->players[0].shortname, KIND_PLAYER);
             }
             notify_main_thread(b->wakeup_fd);
             pthread_mutex_unlock(&g_bus_lock);
@@ -942,8 +1073,8 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
     pthread_mutex_unlock(&g_bus_lock);
 }
 
-static void bus_emit_player(BusDaemon *b, MprisPlayer *p) {
-    push_player_event(p);
+static void bus_emit_player(BusDaemon *b, MprisPlayer *p, enum EventKind kind) {
+    push_player_event(p, kind);
     notify_main_thread(b->wakeup_fd);
 }
 
@@ -972,8 +1103,9 @@ static void bus_flush_pending_fetches(BusDaemon *b) {
         pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *orig = bus_find_by_busname(b, p->busname);
         if (orig) {
+            enum EventKind kind = player_change_kind(orig, p);
             player_apply(orig, p);
-            bus_emit_player(b, orig);
+            bus_emit_player(b, orig, kind);
         }
         pthread_mutex_unlock(&g_bus_lock);
     }
@@ -1013,8 +1145,9 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
     pthread_mutex_lock(&g_bus_lock);
     MprisPlayer *orig = bus_find_by_busname(b, busname);
     if (orig) {
+        enum EventKind kind = player_change_kind(orig, &tmp);
         player_apply(orig, &tmp);
-        bus_emit_player(b, orig);
+        bus_emit_player(b, orig, kind);
     }
     pthread_mutex_unlock(&g_bus_lock);
     return 0;
@@ -1054,9 +1187,9 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
         if (orig) {
             player_apply(orig, &tmp);
             if (!b->focused_player[0])
-                emit_player_and_switch(b, orig->shortname);
+                emit_player_and_switch(b, orig->shortname, KIND_PLAYER_ADDED);
             else
-                bus_emit_player(b, orig);
+                bus_emit_player(b, orig, KIND_PLAYER_ADDED);
         }
         pthread_mutex_unlock(&g_bus_lock);
     } else if (strlen(old_owner) > 0 && strlen(new_owner) == 0) {
@@ -1078,7 +1211,7 @@ static int on_player_switched(sd_bus_message *m, void *userdata, sd_bus_error *e
         return 0;
     }
 
-    emit_player_and_switch(b, name);
+    emit_player_and_switch(b, name, KIND_PLAYER);
     pthread_mutex_unlock(&g_bus_lock);
     return 0;
 }
@@ -1146,7 +1279,7 @@ static void bus_discover_players(BusDaemon *b) {
 
     if (b->n_players > 0 && !b->focused_player[0]) {
         pthread_mutex_lock(&g_bus_lock);
-        emit_player_and_switch(b, b->players[0].shortname);
+        emit_player_and_switch(b, b->players[0].shortname, KIND_PLAYER);
         pthread_mutex_unlock(&g_bus_lock);
     }
 }
@@ -1306,7 +1439,7 @@ static void refresh_position(SockClient *clients, int n_clients) {
     pthread_mutex_unlock(&g_bus_lock);
 
     if (found && has_snapshot_client(clients, n_clients)) {
-        cJSON *root = build_snapshot("position");
+        cJSON *root = build_snapshot(kind_name(KIND_PLAYER_POSITION));
         char *line = json_line(root);
         cJSON_Delete(root);
         if (!line)
@@ -1569,7 +1702,7 @@ int daemon_run(void) {
                 while (eq_pop(&event)) {
                     char *snap = NULL;
                     if (has_snapshot_client(clients, n_clients)) {
-                        cJSON *root = build_snapshot(event.type);
+                        cJSON *root = build_snapshot(event.kind);
                         snap = json_line(root);
                         cJSON_Delete(root);
                     }
@@ -1649,24 +1782,18 @@ int daemon_run(void) {
                 if (ci < 0)
                     continue;
 
-                if (events[i].events & (EPOLLHUP | EPOLLERR)) {
-                    client_remove(clients, &n_clients, ci, epfd);
-                    continue;
-                }
-
-                if (events[i].events & EPOLLIN) {
+                if (events[i].events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
                     char drain[256];
                     ssize_t nr = recv(fd, drain, sizeof(drain) - 1, MSG_DONTWAIT);
-                    if (nr == 0 ||
-                        (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                        client_remove(clients, &n_clients, ci, epfd);
-                        continue;
-                    }
+                    bool dead =
+                        nr == 0 ||
+                        (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+                        (events[i].events & (EPOLLHUP | EPOLLERR));
                     if (nr > 0) {
                         drain[nr] = '\0';
                         if (!clients[ci].snapshot && strstr(drain, "snapshot")) {
                             clients[ci].snapshot = true;
-                            cJSON *root = build_snapshot("snapshot");
+                            cJSON *root = build_snapshot(kind_name(KIND_SNAPSHOT));
                             char *line = json_line(root);
                             cJSON_Delete(root);
                             if (line) {
@@ -1674,6 +1801,19 @@ int daemon_run(void) {
                                 free(line);
                             }
                         }
+                        if (strstr(drain, "refresh") && has_snapshot_client(clients, n_clients)) {
+                            cJSON *root = build_snapshot(kind_name(KIND_STREAM_SWITCH));
+                            char *line = json_line(root);
+                            cJSON_Delete(root);
+                            if (line) {
+                                sock_broadcast_snapshot(clients, &n_clients, line);
+                                free(line);
+                            }
+                        }
+                    }
+                    if (dead) {
+                        client_remove(clients, &n_clients, ci, epfd);
+                        continue;
                     }
                 }
 

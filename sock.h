@@ -64,7 +64,8 @@ int sock_client_connect(void);
 /* Read and print lines from the socket, filtering by type if non-NULL.
  * With snapshot set, the daemon's full-state snapshots are requested and
  * only those are printed. Blocks until the connection closes. */
-void sock_client_listen(int fd, const char *type_filter, const char *player_filter, bool snapshot);
+void sock_client_listen(int fd, const char *type_filter, const char *player_filter,
+                        const char *event_filter, bool snapshot);
 
 /* Clean up lock file (called on daemon exit) */
 void sock_cleanup(void);

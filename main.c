@@ -3,6 +3,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
 
 #include "pw.h"
 #include "mpris.h"
@@ -14,7 +15,8 @@ static void usage(void) {
             "usage: nyq <command> [args]\n"
             "\n"
             "  daemon\n"
-            "  listen [--type sink|player] [--player NAME] [--snapshot] [--reconnect]\n"
+            "  listen [--type sink|player] [--player NAME] [--event KIND,...]\n"
+            "         [--snapshot] [--reconnect]\n"
             "\n"
             "  sink status|vol-up|vol-down|mute|next|prev\n"
             "\n"
@@ -50,11 +52,34 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
+/* Tell a running daemon that shared state changed so it re-broadcasts.
+ * Half-close and wait for the daemon to drop us: closing right after the
+ * write makes the daemon's initial-state write fail and it would discard
+ * our request with the fd. */
+static void notify_daemon_refresh(void) {
+    int fd = sock_client_connect();
+    if (fd < 0)
+        return;
+
+    const char msg[] = "refresh\n";
+    if (write(fd, msg, sizeof(msg) - 1) < 0) {
+        close(fd);
+        return;
+    }
+    shutdown(fd, SHUT_WR);
+
+    char buf[64];
+    while (read(fd, buf, sizeof(buf)) > 0) {
+    }
+    close(fd);
+}
+
 static int cmd_listen(int argc, char *argv[]) {
     const char *type_filter = NULL;
     const char *player_filter = NULL;
     bool snapshot = false;
     bool reconnect = false;
+    const char *event_filter = NULL;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--type") == 0 && i + 1 < argc)
@@ -65,6 +90,10 @@ static int cmd_listen(int argc, char *argv[]) {
             player_filter = argv[++i];
         else if (strncmp(argv[i], "--player=", 9) == 0)
             player_filter = argv[i] + 9;
+        else if (strncmp(argv[i], "--event=", 8) == 0)
+            event_filter = argv[i] + 8;
+        else if (strcmp(argv[i], "--event") == 0 && i + 1 < argc)
+            event_filter = argv[++i];
         else if (strcmp(argv[i], "--snapshot") == 0)
             snapshot = true;
         else if (strcmp(argv[i], "--reconnect") == 0)
@@ -90,7 +119,7 @@ static int cmd_listen(int argc, char *argv[]) {
             continue;
         }
 
-        sock_client_listen(fd, type_filter, player_filter, snapshot);
+        sock_client_listen(fd, type_filter, player_filter, event_filter, snapshot);
         close(fd);
 
         if (!reconnect)
@@ -147,10 +176,12 @@ static int cmd_app(int argc, char *argv[]) {
     const char *a1 = argc >= 4 ? argv[3] : NULL;
     const char *a2 = argc >= 5 ? argv[4] : NULL;
 
-    if (strcmp(verb, "cycle-next") == 0)
-        return pw_app_cycle(+1);
-    if (strcmp(verb, "cycle-prev") == 0)
-        return pw_app_cycle(-1);
+    if (strcmp(verb, "cycle-next") == 0 || strcmp(verb, "cycle-prev") == 0) {
+        int r = pw_app_cycle(strcmp(verb, "cycle-next") == 0 ? +1 : -1);
+        if (r == 0)
+            notify_daemon_refresh();
+        return r;
+    }
 
     const char *name = NULL;
     const char *value = NULL;

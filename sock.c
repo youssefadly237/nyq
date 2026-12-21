@@ -265,7 +265,26 @@ int sock_client_connect(void) {
     return fd;
 }
 
-void sock_client_listen(int fd, const char *type_filter, const char *player_filter, bool snapshot) {
+static bool in_list(const char *list, const char *value) {
+    if (!list || !value || !value[0])
+        return false;
+    if (strcmp(list, "all") == 0)
+        return true;
+
+    size_t n = strlen(value);
+    const char *p = list;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == n && strncmp(p, value, n) == 0)
+            return true;
+        p = comma ? comma + 1 : NULL;
+    }
+    return false;
+}
+
+void sock_client_listen(int fd, const char *type_filter, const char *player_filter,
+                        const char *event_filter, bool snapshot) {
     char buf[2048];
     char line[SOCK_LINE_MAX];
     int line_len = 0;
@@ -307,6 +326,11 @@ void sock_client_listen(int fd, const char *type_filter, const char *player_filt
                             cJSON *nm = cJSON_GetObjectItemCaseSensitive(root, "name");
                             if (!cJSON_IsString(nm) ||
                                 strstr(nm->valuestring, player_filter) == NULL)
+                                pass = 0;
+                        }
+                        if (pass && event_filter) {
+                            cJSON *kd = cJSON_GetObjectItemCaseSensitive(root, "kind");
+                            if (!cJSON_IsString(kd) || !in_list(event_filter, kd->valuestring))
                                 pass = 0;
                         }
                         cJSON_Delete(root);
