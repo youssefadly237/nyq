@@ -731,6 +731,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
                 s_copy(st->last_sink, sizeof(st->last_sink), sk->name);
             }
             eq_push_internal(KIND_LINK);
+            notify_main_thread(d->wakeup_fd);
         }
         return;
     }
@@ -903,14 +904,16 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
         }
     }
 
-    if (d->metadata && pw_proxy_get_id((struct pw_proxy *)d->metadata) == id) {
+    if (d->metadata && pw_proxy_get_bound_id((struct pw_proxy *)d->metadata) == id) {
         spa_hook_remove(&d->metadata_listener);
         pw_proxy_destroy((struct pw_proxy *)d->metadata);
         d->metadata = NULL;
     }
 
-    if (pw_link_map_remove(&d->links, id))
+    if (pw_link_map_remove(&d->links, id)) {
         eq_push_internal(KIND_LINK);
+        notify_main_thread(d->wakeup_fd);
+    }
 
     for (int i = 0; i < d->n_pw_clients; i++) {
         if (d->clients[i].id == id) {
