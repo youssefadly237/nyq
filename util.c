@@ -25,6 +25,15 @@ static void write_all(int fd, const char *buf, int n) {
     }
 }
 
+int runtime_file_path(char *buf, size_t len, const char *name) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime)
+        return -1;
+
+    int n = snprintf(buf, len, "%s/%s", runtime, name);
+    return (n < 0 || (size_t)n >= len) ? -1 : 0;
+}
+
 /* 3 = exact, 2 = dot-component prefix, 1 = substring, 0 = no match */
 int name_match_rank(const char *candidate, const char *name) {
     if (!name || !name[0])

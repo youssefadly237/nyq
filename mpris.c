@@ -48,10 +48,8 @@ const char *mpris_state_path(void) {
     static char path[256];
     if (path[0])
         return path;
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (!runtime)
+    if (runtime_file_path(path, sizeof(path), "nyq.state") < 0)
         return NULL;
-    snprintf(path, sizeof(path), "%s/nyq.state", runtime);
     return path;
 }
 

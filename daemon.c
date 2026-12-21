@@ -1189,7 +1189,18 @@ static cJSON *build_snapshot(const char *changed) {
         }
 
         char focused_name[64] = {0};
+        char focused_stream[256] = {0};
         mpris_state_read(focused_name, sizeof(focused_name));
+        pw_focused_stream(focused_stream, sizeof(focused_stream));
+        bool stream_focus_valid = false;
+        if (focused_stream[0] && g_pw) {
+            for (int i = 0; i < g_pw->n_streams; i++)
+                if (g_pw->streams[i].base.id != 0 &&
+                    strcmp(g_pw->streams[i].node_name, focused_stream) == 0) {
+                    stream_focus_valid = true;
+                    break;
+                }
+        }
 
         for (int i = 0; i < g_pw->n_streams; i++) {
             DaemonStream *st = &g_pw->streams[i];
@@ -1203,8 +1214,10 @@ static cJSON *build_snapshot(const char *changed) {
             cJSON_AddStringToObject(item, "icon", volume_icon(st->base.level, st->base.muted));
             cJSON_AddStringToObject(item, "sink", target ? target->name : "");
             cJSON_AddStringToObject(item, "sink-nick", target ? target->nick : "");
-            cJSON_AddBoolToObject(item, "focused",
-                                  focused_name[0] && strcasecmp(st->name, focused_name) == 0);
+            bool is_focused = stream_focus_valid
+                                  ? strcmp(st->node_name, focused_stream) == 0
+                                  : (focused_name[0] && strcasecmp(st->name, focused_name) == 0);
+            cJSON_AddBoolToObject(item, "focused", is_focused);
             cJSON_AddItemToArray(streams, item);
         }
 

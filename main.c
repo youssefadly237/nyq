@@ -21,6 +21,7 @@ static void usage(void) {
             "  app volume [NAME] [LEVEL|+/-DELTA]\n"
             "  app mute [NAME] [on|off|toggle]\n"
             "  app move [NAME] SINK\n"
+            "  app cycle-next|cycle-prev\n"
             "  (NAME defaults to the focused player)\n"
             "\n"
             "  player [--player=LIST] [--ignore-player=LIST] [--all-players] <verb> [args]\n"
@@ -146,6 +147,11 @@ static int cmd_app(int argc, char *argv[]) {
     const char *a1 = argc >= 4 ? argv[3] : NULL;
     const char *a2 = argc >= 5 ? argv[4] : NULL;
 
+    if (strcmp(verb, "cycle-next") == 0)
+        return pw_app_cycle(+1);
+    if (strcmp(verb, "cycle-prev") == 0)
+        return pw_app_cycle(-1);
+
     const char *name = NULL;
     const char *value = NULL;
 
@@ -181,9 +187,11 @@ static int cmd_app(int argc, char *argv[]) {
         return 1;
     }
 
-    char focused[64] = {0};
+    char focused[256] = {0};
     if (!name) {
-        mpris_state_read(focused, sizeof(focused));
+        /* the cycled stream wins, then the focused player */
+        if (pw_focused_stream(focused, sizeof(focused)) < 0)
+            mpris_state_read(focused, sizeof(focused));
         name = focused;
     }
     if (!name[0]) {

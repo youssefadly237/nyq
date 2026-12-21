@@ -158,6 +158,7 @@ typedef enum {
     PW_CMD_APP_VOLUME,
     PW_CMD_APP_MUTE,
     PW_CMD_APP_MOVE,
+    PW_CMD_APP_CYCLE,
 } PwCmd;
 
 typedef struct {
@@ -189,8 +190,8 @@ typedef struct {
     double app_value;
     bool app_relative;
     bool app_has_value;
-    int app_mute; /* -1 toggle, 0 off, 1 on */
-    int move_dir; /* 0 = by name, +1/-1 = cycle */
+    int app_mute;  /* -1 toggle, 0 off, 1 on */
+    int direction; /* 0 = by name, +1/-1 = cycle */
     char move_sink[256];
     char move_stream_label[128];
     char move_sink_label[256];
@@ -232,6 +233,7 @@ static void finish(PwState *s);
 static void finish_app(PwState *s);
 static void select_app_target(PwState *s);
 static void do_app_move(PwState *s);
+static void do_app_cycle(PwState *s);
 static void app_name_normalize(const struct spa_dict *props, char *buf, size_t len);
 static void emit_app(const char *name, float level, bool muted);
 
@@ -246,6 +248,10 @@ static void on_core_done(void *data, uint32_t id, int seq) {
     case PHASE_WAIT_GLOBALS:
         if (s->cmd == PW_CMD_APP_MOVE) {
             do_app_move(s);
+            break;
+        }
+        if (s->cmd == PW_CMD_APP_CYCLE) {
+            do_app_cycle(s);
             break;
         }
         if (s->app_mode) {
@@ -847,6 +853,44 @@ static void select_app_target(PwState *s) {
     s_copy(s->target_name, sizeof(s->target_name), s->streams[i].name);
 }
 
+/* Focused stream chosen by `app cycle-*` */
+static const char *stream_focus_path(void) {
+    static char path[256];
+    static int state;
+    if (state == 0)
+        state = runtime_file_path(path, sizeof(path), "nyq.stream") == 0 ? 1 : -1;
+    return state > 0 ? path : NULL;
+}
+
+int pw_focused_stream(char *buf, size_t len) {
+    buf[0] = '\0';
+    const char *path = stream_focus_path();
+    if (!path)
+        return -1;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    if (fgets(buf, (int)len, f)) {
+        size_t l = strlen(buf);
+        if (l > 0 && buf[l - 1] == '\n')
+            buf[l - 1] = '\0';
+    }
+    fclose(f);
+    return buf[0] ? 0 : -1;
+}
+
+static int stream_focus_write(const char *name) {
+    const char *path = stream_focus_path();
+    if (!path)
+        return -1;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    fprintf(f, "%s\n", name ? name : "");
+    fclose(f);
+    return 0;
+}
+
 static void emit_move(void *self) {
     PwState *s = self;
 
@@ -869,6 +913,45 @@ static void emit_sink_switch(void *self) {
     cJSON_Delete(root);
 }
 
+static void do_app_cycle(PwState *s) {
+    if (s->n_streams == 0) {
+        fprintf(stderr, "nyq: no app streams\n");
+        s->error = -1;
+        pw_main_loop_quit(s->loop);
+        return;
+    }
+
+    char cur[256] = {0};
+    pw_focused_stream(cur, sizeof(cur));
+    int idx = -1;
+    for (int i = 0; i < s->n_streams; i++) {
+        if (strcmp(s->streams[i].node_name, cur) == 0) {
+            idx = i;
+            break;
+        }
+    }
+
+    int dir = s->direction >= 0 ? 1 : -1;
+    int next =
+        idx < 0 ? (dir > 0 ? 0 : s->n_streams - 1) : (idx + dir + s->n_streams) % s->n_streams;
+    if (stream_focus_write(s->streams[next].node_name) < 0) {
+        fprintf(stderr, "nyq: cannot store the focused stream\n");
+        s->error = -1;
+        pw_main_loop_quit(s->loop);
+        return;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "stream");
+    cJSON_AddStringToObject(root, "name", s->streams[next].name);
+    cJSON_AddStringToObject(root, "event", "focused");
+    emit_json(STDOUT_FILENO, root);
+    cJSON_Delete(root);
+
+    s->phase = PHASE_DONE;
+    pw_main_loop_quit(s->loop);
+}
+
 static void do_app_move(PwState *s) {
     int si = match_stream_index(s);
     uint32_t stream_id = si < 0 ? 0 : s->streams[si].id;
@@ -878,14 +961,14 @@ static void do_app_move(PwState *s) {
     uint32_t sink_id = 0;
     const char *sink_label = "";
 
-    if (s->move_dir != 0 && s->n_sinks > 0) {
+    if (s->direction != 0 && s->n_sinks > 0) {
         /* base the cycle on the sink the stream is currently linked to */
         uint32_t current = pw_link_map_target(&s->links, stream_id);
         int cur = -1;
         for (int j = 0; current != 0 && j < s->n_sinks; j++)
             if (s->sinks[j].id == current)
                 cur = j;
-        int pick = cur < 0 ? 0 : (cur + s->move_dir + s->n_sinks) % s->n_sinks;
+        int pick = cur < 0 ? 0 : (cur + s->direction + s->n_sinks) % s->n_sinks;
         sink_id = s->sinks[pick].id;
         sink_label = s->sinks[pick].nick[0] ? s->sinks[pick].nick : s->sinks[pick].name;
         sink_best = 3;
@@ -998,7 +1081,8 @@ static int pw_run(PwCmd cmd, const AppArgs *app) {
     s.cmd = cmd;
     s.card_device = -1;
     s.route_index = -1;
-    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE || cmd == PW_CMD_APP_MOVE;
+    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE || cmd == PW_CMD_APP_MOVE ||
+                 cmd == PW_CMD_APP_CYCLE;
     s.app_mute = -1;
 
     if (app) {
@@ -1008,7 +1092,7 @@ static int pw_run(PwCmd cmd, const AppArgs *app) {
         s.app_relative = app->relative;
         s.app_value = app->value;
         s.app_mute = app->mute;
-        s.move_dir = app->direction;
+        s.direction = app->direction;
         if (app->sink)
             s_copy(s.move_sink, sizeof(s.move_sink), app->sink);
     }
@@ -1106,4 +1190,8 @@ int pw_app_mute(const char *name, int mode) {
 int pw_app_move(const char *name, int direction, const char *sink) {
     AppArgs app = {.name = name, .direction = direction, .sink = sink};
     return pw_run(PW_CMD_APP_MOVE, &app);
+}
+int pw_app_cycle(int direction) {
+    AppArgs app = {.direction = direction};
+    return pw_run(PW_CMD_APP_CYCLE, &app);
 }

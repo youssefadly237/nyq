@@ -62,7 +62,9 @@ nyq app volume 0.5                     # set absolute level
 nyq app volume +0.05                   # relative
 nyq app volume spotify 0.5             # explicit player
 nyq app mute   [on|off|toggle]
-nyq app move   [NAME] SINK|next|prev   # move the stream (a sink named "next" needs its full name)
+nyq app move   [NAME] SINK|next|prev   # move the stream (a sink named "next"
+                                       # needs its full name)
+nyq app cycle-next|cycle-prev          # focus the next/previous stream
 ```
 
 ### Player commands
