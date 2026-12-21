@@ -1,5 +1,5 @@
-#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,8 +18,10 @@ static void usage(void) {
             "\n"
             "  sink status|vol-up|vol-down|mute|next|prev\n"
             "\n"
-            "  app volume NAME [LEVEL|+/-DELTA]\n"
-            "  app mute NAME [on|off|toggle]\n"
+            "  app volume [NAME] [LEVEL|+/-DELTA]\n"
+            "  app mute [NAME] [on|off|toggle]\n"
+            "  app move [NAME] SINK\n"
+            "  (NAME defaults to the focused player)\n"
             "\n"
             "  player [--player=LIST] [--ignore-player=LIST] [--all-players] <verb> [args]\n"
             "         [--format=TEMPLATE]\n"
@@ -120,23 +122,96 @@ static int cmd_sink(int argc, char *argv[]) {
     return 1;
 }
 
+/* True when s parses fully as a number ("0.5", "+0.05", "-0.05"). */
+static bool is_number(const char *s) {
+    char *end = NULL;
+    if (!s || !s[0])
+        return false;
+    strtod(s, &end);
+    return end && *end == '\0';
+}
+
+static bool is_mute_mode(const char *s) {
+    return s && (strcmp(s, "on") == 0 || strcmp(s, "off") == 0 || strcmp(s, "toggle") == 0 ||
+                 strcmp(s, "1") == 0 || strcmp(s, "0") == 0);
+}
+
 static int cmd_app(int argc, char *argv[]) {
-    if (argc < 4) {
+    if (argc < 3) {
         usage();
         return 1;
     }
 
     const char *verb = argv[2];
-    const char *name = argv[3];
-    const char *value = argc >= 5 ? argv[4] : NULL;
+    const char *a1 = argc >= 4 ? argv[3] : NULL;
+    const char *a2 = argc >= 5 ? argv[4] : NULL;
 
-    if (strcmp(verb, "volume") == 0)
-        return pw_app_volume(name, value);
-    if (strcmp(verb, "mute") == 0)
-        return pw_app_mute(name, value);
+    const char *name = NULL;
+    const char *value = NULL;
 
-    fprintf(stderr, "nyq: unknown app command: %s\n", verb);
-    return 1;
+    if (strcmp(verb, "volume") == 0) {
+        if (is_number(a1)) {
+            value = a1;
+            name = a2;
+        } else {
+            name = a1;
+            value = a2;
+        }
+    } else if (strcmp(verb, "mute") == 0) {
+        if (is_mute_mode(a1)) {
+            value = a1;
+            name = a2;
+        } else {
+            name = a1;
+            value = a2;
+        }
+    } else if (strcmp(verb, "move") == 0) {
+        if (a2) {
+            name = a1;
+            value = a2;
+        } else {
+            value = a1;
+        }
+        if (!value) {
+            fprintf(stderr, "nyq: app move needs a sink\n");
+            return 1;
+        }
+    } else {
+        fprintf(stderr, "nyq: unknown app command: %s\n", verb);
+        return 1;
+    }
+
+    char focused[64] = {0};
+    if (!name) {
+        mpris_state_read(focused, sizeof(focused));
+        name = focused;
+    }
+    if (!name[0]) {
+        fprintf(stderr, "nyq: no focused player\n");
+        return 1;
+    }
+
+    if (strcmp(verb, "volume") == 0) {
+        bool has_value = value != NULL;
+        bool relative = has_value && (value[0] == '+' || value[0] == '-');
+        return pw_app_volume(name, has_value, relative, has_value ? strtod(value, NULL) : 0);
+    }
+    if (strcmp(verb, "move") == 0) {
+        if (strcmp(value, "--next") == 0 || strcmp(value, "next") == 0)
+            return pw_app_move(name, +1, NULL);
+        if (strcmp(value, "--prev") == 0 || strcmp(value, "prev") == 0)
+            return pw_app_move(name, -1, NULL);
+        return pw_app_move(name, 0, value);
+    }
+
+    int mode = -1;
+    if (value) {
+        if (strcmp(value, "on") == 0 || strcmp(value, "1") == 0)
+            mode = 1;
+        else if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0)
+            mode = 0;
+    }
+    return pw_app_mute(name, mode);
 }
 
 static int cmd_player(int argc, char *argv[]) {

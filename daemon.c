@@ -37,7 +37,6 @@
 #define MAX_STREAMS 64
 #define MAX_PW_CLIENTS 64
 #define MAX_PLAYERS MPRIS_MAX_PLAYERS
-#define MAX_LINKS 64
 #define MAX_CLIENTS SOCK_MAX_CLIENTS
 #define EVENT_QUEUE_SIZE 64
 
@@ -204,12 +203,6 @@ typedef struct {
     char artist[256];
 } DaemonStream;
 
-typedef struct {
-    uint32_t id;
-    uint32_t output_node;
-    uint32_t input_node;
-} DaemonLink;
-
 static cJSON *sink_to_json(const DaemonSink *sink, bool is_default) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "sink");
@@ -261,8 +254,7 @@ typedef struct {
     DaemonStream streams[MAX_STREAMS];
     int n_streams;
 
-    DaemonLink links[MAX_LINKS];
-    int n_links;
+    PwLinkMap links;
 
     DaemonPwClient clients[MAX_PW_CLIENTS];
     int n_pw_clients;
@@ -595,26 +587,8 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
     }
 
     if (strcmp(type, PW_TYPE_INTERFACE_Link) == 0) {
-        const char *out_str = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
-        const char *in_str = spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE);
-        if (!out_str || !in_str)
-            return;
-
-        int idx = -1;
-        for (int i = 0; i < MAX_LINKS; i++) {
-            if (d->links[i].id == 0) {
-                idx = i;
-                break;
-            }
-        }
-        if (idx < 0)
-            return;
-        if (idx >= d->n_links)
-            d->n_links = idx + 1;
-        d->links[idx].id = id;
-        d->links[idx].output_node = (uint32_t)strtoul(out_str, NULL, 10);
-        d->links[idx].input_node = (uint32_t)strtoul(in_str, NULL, 10);
-        eq_push_internal("link");
+        if (pw_link_map_add(&d->links, id, props))
+            eq_push_internal("link");
         return;
     }
 
@@ -790,13 +764,8 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
         d->metadata = NULL;
     }
 
-    for (int i = 0; i < d->n_links; i++) {
-        if (d->links[i].id == id) {
-            d->links[i].id = 0;
-            eq_push_internal("link");
-            break;
-        }
-    }
+    if (pw_link_map_remove(&d->links, id))
+        eq_push_internal("link");
 
     for (int i = 0; i < d->n_pw_clients; i++) {
         if (d->clients[i].id == id) {
@@ -1186,13 +1155,10 @@ static void bus_discover_players(BusDaemon *b) {
 
 /* Combined state for `listen --snapshot` consumers. */
 static DaemonSink *stream_sink(PwDaemon *d, uint32_t stream_node) {
-    for (int i = 0; i < d->n_links; i++) {
-        if (d->links[i].id == 0 || d->links[i].output_node != stream_node)
-            continue;
-        for (int j = 0; j < d->n_sinks; j++)
-            if (d->sinks[j].base.id == d->links[i].input_node)
-                return &d->sinks[j];
-    }
+    uint32_t target = pw_link_map_target(&d->links, stream_node);
+    for (int j = 0; target != 0 && j < d->n_sinks; j++)
+        if (d->sinks[j].base.id == target)
+            return &d->sinks[j];
     return NULL;
 }
 

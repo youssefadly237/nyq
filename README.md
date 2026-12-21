@@ -54,13 +54,15 @@ nyq sink prev      # cycle to previous sink
 ### App commands
 
 `NAME` matches an app's stream by its app/player name (e.g. `spotify`, `brave`,
-`mpv`).
+`mpv`) and defaults to the focused player.
 
 ```bash
-nyq app volume NAME                # print the stream's volume/mute
-nyq app volume NAME 0.5            # set absolute level
-nyq app volume NAME +0.05         # relative
-nyq app mute   NAME [on|off|toggle]
+nyq app volume                         # print the focused stream's volume/mute
+nyq app volume 0.5                     # set absolute level
+nyq app volume +0.05                   # relative
+nyq app volume spotify 0.5             # explicit player
+nyq app mute   [on|off|toggle]
+nyq app move   [NAME] SINK|next|prev   # move the stream (a sink named "next" needs its full name)
 ```
 
 ### Player commands
