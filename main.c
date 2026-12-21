@@ -52,17 +52,15 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-/* Tell a running daemon that shared state changed so it re-broadcasts.
- * Half-close and wait for the daemon to drop us: closing right after the
- * write makes the daemon's initial-state write fail and it would discard
- * our request with the fd. */
-static void notify_daemon_refresh(void) {
+/* Send a request to a running daemon. Half-close and wait for it to drop
+ * us: closing right after the write makes the daemon's initial-state write
+ * fail and it would discard our request with the fd. */
+static void notify_daemon(const char *msg) {
     int fd = sock_client_connect();
     if (fd < 0)
         return;
 
-    const char msg[] = "refresh\n";
-    if (write(fd, msg, sizeof(msg) - 1) < 0) {
+    if (write(fd, msg, strlen(msg)) < 0) {
         close(fd);
         return;
     }
@@ -72,6 +70,17 @@ static void notify_daemon_refresh(void) {
     while (read(fd, buf, sizeof(buf)) > 0) {
     }
     close(fd);
+}
+
+/* Shared state changed outside the daemon: let it re-broadcast. */
+static void notify_daemon_refresh(void) {
+    notify_daemon("refresh\n");
+}
+
+/* The default sink changed: metadata updates are not broadcast to other
+ * clients, so ask the daemon to re-read them. */
+static void notify_daemon_sink(void) {
+    notify_daemon("refresh-sink\n");
 }
 
 static int cmd_listen(int argc, char *argv[]) {
@@ -143,10 +152,12 @@ static int cmd_sink(int argc, char *argv[]) {
         return pw_oneshot_vol_down();
     if (strcmp(verb, "mute") == 0)
         return pw_oneshot_mute();
-    if (strcmp(verb, "next") == 0)
-        return pw_oneshot_sink_next();
-    if (strcmp(verb, "prev") == 0)
-        return pw_oneshot_sink_prev();
+    if (strcmp(verb, "next") == 0 || strcmp(verb, "prev") == 0) {
+        int r = strcmp(verb, "next") == 0 ? pw_oneshot_sink_next() : pw_oneshot_sink_prev();
+        if (r == 0)
+            notify_daemon_sink();
+        return r;
+    }
 
     fprintf(stderr, "nyq: unknown sink command: %s\n", verb);
     return 1;

@@ -588,6 +588,22 @@ static const struct pw_metadata_events metadata_events_daemon = {
     .property = on_metadata_property_daemon,
 };
 
+/* Re-read the metadata: a fresh bind replays all current values, while
+ * property changes are not broadcast to already-bound clients.
+ * TODO: drop this workaround once pipewire#5612 is fixed (MR !3287). */
+static void rebind_metadata(PwDaemon *d) {
+    if (!d->metadata)
+        return;
+
+    uint32_t id = pw_proxy_get_bound_id((struct pw_proxy *)d->metadata);
+    spa_hook_remove(&d->metadata_listener);
+    pw_proxy_destroy((struct pw_proxy *)d->metadata);
+    d->metadata =
+        pw_registry_bind(d->registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
+    if (d->metadata)
+        pw_metadata_add_listener(d->metadata, &d->metadata_listener, &metadata_events_daemon, d);
+}
+
 /* Registry callbacks */
 
 static void pw_subscribe_sink(DaemonSink *sink) {
@@ -1801,7 +1817,13 @@ int daemon_run(void) {
                                 free(line);
                             }
                         }
-                        if (strstr(drain, "refresh") && has_snapshot_client(clients, n_clients)) {
+                        if (strncmp(drain, "refresh-sink", 12) == 0 && g_pw) {
+                            pw_thread_loop_lock(g_pw->loop);
+                            rebind_metadata(g_pw);
+                            pw_thread_loop_unlock(g_pw->loop);
+                        }
+                        if (strncmp(drain, "refresh\n", 8) == 0 &&
+                            has_snapshot_client(clients, n_clients)) {
                             cJSON *root = build_snapshot(kind_name(KIND_STREAM_SWITCH));
                             char *line = json_line(root);
                             cJSON_Delete(root);
