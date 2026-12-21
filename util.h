@@ -30,6 +30,10 @@
         sd_journal_print(LOG_INFO, fmt, ##__VA_ARGS__);                                            \
     } while (0)
 
+/* Rank a name against a query: 3 = exact, 2 = dot-component prefix,
+ * 1 = substring, 0 = no match. */
+int name_match_rank(const char *candidate, const char *name);
+
 /* Volume math
  * PipeWire wire format: linear (0.0-1.0)
  * Display/user-facing: perceptual (cubic root)

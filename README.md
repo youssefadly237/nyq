@@ -51,6 +51,18 @@ nyq sink next      # cycle to next sink
 nyq sink prev      # cycle to previous sink
 ```
 
+### App commands
+
+`NAME` matches an app's stream by its app/player name (e.g. `spotify`, `brave`,
+`mpv`).
+
+```bash
+nyq app volume NAME                # print the stream's volume/mute
+nyq app volume NAME 0.5            # set absolute level
+nyq app volume NAME +0.05         # relative
+nyq app mute   NAME [on|off|toggle]
+```
+
 ### Player commands
 
 Player commands accept selection options anywhere after `player`:
@@ -59,14 +71,14 @@ Player commands accept selection options anywhere after `player`:
 - `--ignore-player=LIST` - exclude these players
 - `--all-players` - act on every selected player instead of just the first
 
-Without `--player`, the focused player (from `nyq.state`) is preferred, then
-any other player.
+Without `--player`, the focused player (from `nyq.state`) is preferred, then any
+other player.
 
-`--format=TEMPLATE` replaces the JSON output with a rendered line. Variables
-are the fields of the command's JSON output (metadata keys for `metadata`),
-with the functions `lc`, `uc`, `duration` (seconds to `m:ss`), `trunc(value, n)`
-and `default(value, fallback)`. `keys()` prints the variable names available
-for the current command and player:
+`--format=TEMPLATE` replaces the JSON output with a rendered line. Variables are
+the fields of the command's JSON output (metadata keys for `metadata`), with the
+functions `lc`, `uc`, `duration` (seconds to `m:ss`), `trunc(value, n)` and
+`default(value, fallback)`. `keys()` prints the variable names available for the
+current command and player:
 
 ```bash
 nyq player status --format '{{ status }}: {{ artist }} - {{ title }}'

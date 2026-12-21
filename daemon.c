@@ -857,7 +857,7 @@ static MprisPlayer *bus_find_by_name(BusDaemon *b, const char *name) {
     if (!name || !name[0])
         return NULL;
     for (int i = 0; i < b->n_players; i++) {
-        if (mpris_match_rank(b->players[i].shortname, name) > 0)
+        if (name_match_rank(b->players[i].shortname, name) > 0)
             return &b->players[i];
     }
     return NULL;

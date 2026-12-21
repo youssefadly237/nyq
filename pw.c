@@ -1,9 +1,11 @@
 #include "pw.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <pipewire/pipewire.h>
@@ -20,6 +22,7 @@
 /* Sink registry */
 
 #define MAX_SINKS 32
+#define MAX_STREAMS 64
 
 /* Shared SPA pod parsing */
 
@@ -73,6 +76,12 @@ typedef struct {
     char nick[256];
 } SinkEntry;
 
+typedef struct {
+    uint32_t id;
+    char name[128];
+    char node_name[256];
+} StreamEntry;
+
 /* State */
 
 typedef enum {
@@ -93,6 +102,8 @@ typedef enum {
     PW_CMD_MUTE,
     PW_CMD_SINK_NEXT,
     PW_CMD_SINK_PREV,
+    PW_CMD_APP_VOLUME,
+    PW_CMD_APP_MUTE,
 } PwCmd;
 
 typedef struct {
@@ -114,8 +125,20 @@ typedef struct {
     SinkEntry sinks[MAX_SINKS];
     int n_sinks;
 
-    uint32_t target_id;
-    char target_name[256];
+    StreamEntry streams[MAX_STREAMS];
+    int n_streams;
+
+    /* app command arguments */
+    char app_query[128];
+    double app_value;
+    bool app_relative;
+    bool app_has_value;
+    int app_mute; /* -1 toggle, 0 off, 1 on */
+    bool app_mode;
+
+    uint32_t target_id;     /* bound node (sink or app) */
+    char target_name[256];  /* app command: matched stream name */
+    char default_sink[256]; /* metadata default.audio.sink */
 
     /* per-sink volume/mute collected for status list */
     float sink_levels[MAX_SINKS];
@@ -145,6 +168,10 @@ static void start_routes(PwState *s);
 static void start_params(PwState *s);
 static void start_next_sink(PwState *s);
 static void finish(PwState *s);
+static void finish_app(PwState *s);
+static void select_app_target(PwState *s);
+static void app_name_normalize(const struct spa_dict *props, char *buf, size_t len);
+static void emit_app(const char *name, float level, bool muted);
 
 /* Core events */
 
@@ -155,8 +182,17 @@ static void on_core_done(void *data, uint32_t id, int seq) {
 
     switch (s->phase) {
     case PHASE_WAIT_GLOBALS:
-        s->phase = PHASE_WAIT_METADATA;
-        s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+        if (s->app_mode) {
+            /* app commands need no metadata */
+            select_app_target(s);
+            if (s->error)
+                break;
+            s->phase = PHASE_WAIT_BIND;
+            start_bind(s);
+        } else {
+            s->phase = PHASE_WAIT_METADATA;
+            s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+        }
         break;
     case PHASE_WAIT_METADATA:
         if (s->cmd == PW_CMD_STATUS) {
@@ -168,8 +204,14 @@ static void on_core_done(void *data, uint32_t id, int seq) {
         }
         break;
     case PHASE_WAIT_BIND:
-        s->phase = PHASE_WAIT_ROUTES;
-        start_routes(s);
+        if (s->app_mode) {
+            /* streams have no card route */
+            s->phase = PHASE_WAIT_PARAMS;
+            start_params(s);
+        } else {
+            s->phase = PHASE_WAIT_ROUTES;
+            start_routes(s);
+        }
         break;
     case PHASE_WAIT_ROUTES:
         s->phase = PHASE_WAIT_PARAMS;
@@ -179,7 +221,10 @@ static void on_core_done(void *data, uint32_t id, int seq) {
         finish(s);
         break;
     case PHASE_WAIT_CONFIRM:
-        emit_sink(STDOUT_FILENO, s->level, s->muted);
+        if (s->app_mode)
+            emit_app(s->target_name, s->level, s->muted);
+        else
+            emit_sink(STDOUT_FILENO, s->level, s->muted);
         s->phase = PHASE_DONE;
         pw_main_loop_quit(s->loop);
         break;
@@ -221,7 +266,7 @@ static int on_metadata_property(void *data, uint32_t subject, const char *key, c
         return 0;
     if (strcmp(key, "default.audio.sink") != 0)
         return 0;
-    parse_name_json(value, s->target_name, sizeof(s->target_name));
+    parse_name_json(value, s->default_sink, sizeof(s->default_sink));
     return 0;
 }
 
@@ -320,7 +365,20 @@ static void on_global(void *data, uint32_t id, uint32_t permissions, const char 
         const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
         if (!media_class || !node_name)
             return;
+
+        if (strcmp(media_class, "Stream/Output/Audio") == 0) {
+            if (s->app_mode && s->n_streams < MAX_STREAMS) {
+                StreamEntry *e = &s->streams[s->n_streams++];
+                e->id = id;
+                snprintf(e->node_name, sizeof(e->node_name), "%s", node_name);
+                app_name_normalize(props, e->name, sizeof(e->name));
+            }
+            return;
+        }
+
         if (strcmp(media_class, "Audio/Sink") != 0)
+            return;
+        if (s->app_mode)
             return;
 
         if (s->n_sinks < MAX_SINKS) {
@@ -347,8 +405,14 @@ static void on_global_remove(void *data, uint32_t id) {
             break;
         }
     }
+    for (int i = 0; i < s->n_streams; i++) {
+        if (s->streams[i].id == id) {
+            s->streams[i] = s->streams[--s->n_streams];
+            break;
+        }
+    }
     if (id == s->target_id) {
-        fprintf(stderr, "nyq: default sink removed\n");
+        fprintf(stderr, "nyq: target removed\n");
         s->error = -1;
         pw_main_loop_quit(s->loop);
     }
@@ -363,6 +427,20 @@ static const struct pw_registry_events registry_events = {
 /* Phase transitions */
 
 static void start_bind(PwState *s) {
+    if (s->app_mode) {
+        s->node =
+            pw_registry_bind(s->registry, s->target_id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+        if (!s->node) {
+            fprintf(stderr, "nyq: failed to bind app node\n");
+            s->error = -1;
+            pw_main_loop_quit(s->loop);
+            return;
+        }
+        pw_node_add_listener(s->node, &s->node_listener, &node_events, s);
+        s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+        return;
+    }
+
     if (!s->metadata) {
         fprintf(stderr, "nyq: no default metadata found\n");
         s->error = -1;
@@ -378,7 +456,7 @@ static void start_bind(PwState *s) {
 
     s->target_id = 0;
     for (int i = 0; i < s->n_sinks; i++) {
-        if (strcmp(s->sinks[i].name, s->target_name) == 0) {
+        if (strcmp(s->sinks[i].name, s->default_sink) == 0) {
             s->target_id = s->sinks[i].id;
             break;
         }
@@ -447,7 +525,7 @@ static void do_sink_cycle(PwState *s, int dir) {
 
     int cur = 0;
     for (int i = 0; i < s->n_sinks; i++) {
-        if (strcmp(s->sinks[i].name, s->target_name) == 0) {
+        if (strcmp(s->sinks[i].name, s->default_sink) == 0) {
             cur = i;
             break;
         }
@@ -526,7 +604,7 @@ static void start_next_sink(PwState *s) {
             cJSON_AddNumberToObject(item, "level", (double)s->sink_levels[i]);
             cJSON_AddBoolToObject(item, "muted", s->sink_muted[i]);
             cJSON_AddStringToObject(item, "icon", volume_icon(s->sink_levels[i], s->sink_muted[i]));
-            cJSON_AddBoolToObject(item, "default", strcmp(s->sinks[i].name, s->target_name) == 0);
+            cJSON_AddBoolToObject(item, "default", strcmp(s->sinks[i].name, s->default_sink) == 0);
             cJSON_AddItemToArray(arr, item);
         }
         emit_sink_list(STDOUT_FILENO, arr);
@@ -581,6 +659,10 @@ static void start_next_sink(PwState *s) {
 /* Finish */
 
 static void finish(PwState *s) {
+    if (s->app_mode) {
+        finish_app(s);
+        return;
+    }
     if (s->cmd == PW_CMD_SINK_NEXT) {
         do_sink_cycle(s, +1);
         return;
@@ -641,13 +723,144 @@ static void finish(PwState *s) {
     s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
 }
 
+/* App (stream) helpers */
+
+static void app_name_normalize(const struct spa_dict *props, char *buf, size_t len) {
+    const char *src = NULL;
+    const char *v;
+
+    if (!src && (v = spa_dict_lookup(props, PW_KEY_APP_NAME)) && v[0])
+        src = v;
+    if (!src && (v = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY)) && v[0])
+        src = v;
+    if (!src && (v = spa_dict_lookup(props, PW_KEY_APP_ID)) && v[0])
+        src = v;
+    if (!src && (v = spa_dict_lookup(props, PW_KEY_MEDIA_NAME)) && v[0])
+        src = v;
+    if (!src)
+        src = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    if (!src)
+        src = "";
+
+    size_t i = 0;
+    for (; src[i] && i + 1 < len; i++)
+        buf[i] = (char)tolower((unsigned char)src[i]);
+    buf[i] = '\0';
+}
+
+static void select_app_target(PwState *s) {
+    int best = 0;
+
+    for (int i = 0; i < s->n_streams; i++) {
+        int r1 = name_match_rank(s->streams[i].name, s->app_query);
+        int r2 = name_match_rank(s->streams[i].node_name, s->app_query);
+        int rank = r1 > r2 ? r1 : r2;
+        if (rank > best) {
+            best = rank;
+            s->target_id = s->streams[i].id;
+            s_copy(s->target_name, sizeof(s->target_name), s->streams[i].name);
+            if (rank == 3)
+                break;
+        }
+    }
+
+    if (best == 0) {
+        fprintf(stderr, "nyq: no app stream matching '%s'\n", s->app_query);
+        s->error = -1;
+        pw_main_loop_quit(s->loop);
+    }
+}
+
+static void emit_app(const char *name, float level, bool muted) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "app");
+    cJSON_AddStringToObject(root, "name", name ? name : "");
+    cJSON_AddNumberToObject(root, "level", (double)level);
+    cJSON_AddBoolToObject(root, "muted", muted);
+    cJSON_AddStringToObject(root, "icon", volume_icon(level, muted));
+    emit_json(STDOUT_FILENO, root);
+    cJSON_Delete(root);
+}
+
+static void finish_app(PwState *s) {
+    if (s->cmd == PW_CMD_APP_VOLUME && !s->app_has_value) {
+        emit_app(s->target_name, s->level, s->muted);
+        s->phase = PHASE_DONE;
+        pw_main_loop_quit(s->loop);
+        return;
+    }
+
+    uint8_t buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod *param;
+
+    if (s->cmd == PW_CMD_APP_VOLUME) {
+        double target = s->app_relative ? s->level + s->app_value : s->app_value;
+        if (target > 1.0)
+            target = 1.0;
+        if (target < 0.0)
+            target = 0.0;
+        float linear = perceptual_to_linear((float)target);
+
+        uint32_t n_ch = s->n_channels;
+        if (n_ch == 0) {
+            param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                                               SPA_PROP_volume, SPA_POD_Float(linear));
+        } else {
+            float *vols = calloc(n_ch, sizeof(float));
+            if (!vols) {
+                fprintf(stderr, "nyq: out of memory\n");
+                s->error = -1;
+                pw_main_loop_quit(s->loop);
+                return;
+            }
+            for (uint32_t i = 0; i < n_ch; i++)
+                vols[i] = linear;
+            param = spa_pod_builder_add_object(
+                &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
+                SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
+            free(vols);
+        }
+        s->level = (float)target;
+    } else {
+        bool new_mute = s->app_mute < 0 ? !s->muted : s->app_mute != 0;
+        param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                                           SPA_PROP_mute, SPA_POD_Bool(new_mute));
+        s->muted = new_mute;
+    }
+
+    pw_node_set_param(s->node, SPA_PARAM_Props, 0, param);
+    s->phase = PHASE_WAIT_CONFIRM;
+    s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+}
+
 /* Entry point */
 
-static int pw_oneshot_run(PwCmd cmd) {
+static int pw_run(PwCmd cmd, const char *name, const char *value) {
     PwState s = {0};
     s.cmd = cmd;
     s.card_device = -1;
     s.route_index = -1;
+    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE;
+
+    if (name)
+        s_copy(s.app_query, sizeof(s.app_query), name);
+    if (value) {
+        s.app_has_value = true;
+        if (cmd == PW_CMD_APP_MUTE) {
+            if (strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0)
+                s.app_mute = 1;
+            else if (strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0)
+                s.app_mute = 0;
+            else
+                s.app_mute = -1;
+        } else {
+            s.app_relative = value[0] == '+' || value[0] == '-';
+            s.app_value = strtod(value, NULL);
+        }
+    } else if (cmd == PW_CMD_APP_MUTE) {
+        s.app_mute = -1;
+    }
 
     pw_init(NULL, NULL);
 
@@ -709,20 +922,26 @@ cleanup:
 /* Public API */
 
 int pw_oneshot_status(void) {
-    return pw_oneshot_run(PW_CMD_STATUS);
+    return pw_run(PW_CMD_STATUS, NULL, NULL);
 }
 int pw_oneshot_vol_up(void) {
-    return pw_oneshot_run(PW_CMD_VOL_UP);
+    return pw_run(PW_CMD_VOL_UP, NULL, NULL);
 }
 int pw_oneshot_vol_down(void) {
-    return pw_oneshot_run(PW_CMD_VOL_DOWN);
+    return pw_run(PW_CMD_VOL_DOWN, NULL, NULL);
 }
 int pw_oneshot_mute(void) {
-    return pw_oneshot_run(PW_CMD_MUTE);
+    return pw_run(PW_CMD_MUTE, NULL, NULL);
 }
 int pw_oneshot_sink_next(void) {
-    return pw_oneshot_run(PW_CMD_SINK_NEXT);
+    return pw_run(PW_CMD_SINK_NEXT, NULL, NULL);
 }
 int pw_oneshot_sink_prev(void) {
-    return pw_oneshot_run(PW_CMD_SINK_PREV);
+    return pw_run(PW_CMD_SINK_PREV, NULL, NULL);
+}
+int pw_app_volume(const char *name, const char *value) {
+    return pw_run(PW_CMD_APP_VOLUME, name, value);
+}
+int pw_app_mute(const char *name, const char *value) {
+    return pw_run(PW_CMD_APP_MUTE, name, value);
 }

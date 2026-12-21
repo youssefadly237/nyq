@@ -18,6 +18,9 @@ static void usage(void) {
             "\n"
             "  sink status|vol-up|vol-down|mute|next|prev\n"
             "\n"
+            "  app volume NAME [LEVEL|+/-DELTA]\n"
+            "  app mute NAME [on|off|toggle]\n"
+            "\n"
             "  player [--player=LIST] [--ignore-player=LIST] [--all-players] <verb> [args]\n"
             "         [--format=TEMPLATE]\n"
             "\n"
@@ -114,6 +117,25 @@ static int cmd_sink(int argc, char *argv[]) {
         return pw_oneshot_sink_prev();
 
     fprintf(stderr, "nyq: unknown sink command: %s\n", verb);
+    return 1;
+}
+
+static int cmd_app(int argc, char *argv[]) {
+    if (argc < 4) {
+        usage();
+        return 1;
+    }
+
+    const char *verb = argv[2];
+    const char *name = argv[3];
+    const char *value = argc >= 5 ? argv[4] : NULL;
+
+    if (strcmp(verb, "volume") == 0)
+        return pw_app_volume(name, value);
+    if (strcmp(verb, "mute") == 0)
+        return pw_app_mute(name, value);
+
+    fprintf(stderr, "nyq: unknown app command: %s\n", verb);
     return 1;
 }
 
@@ -218,6 +240,8 @@ int main(int argc, char *argv[]) {
         return cmd_sink(argc, argv);
     if (strcmp(cmd, "player") == 0)
         return cmd_player(argc, argv);
+    if (strcmp(cmd, "app") == 0)
+        return cmd_app(argc, argv);
 
     fprintf(stderr, "nyq: unknown command: %s\n", cmd);
     usage();

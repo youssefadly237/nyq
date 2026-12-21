@@ -81,10 +81,6 @@ int mpris_resolve_player(sd_bus *bus, const char *name, char *buf, size_t len);
 /* List players that are Playing or Paused, optionally filtered by NAME. */
 int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out, int max);
 
-/* Rank a player name against NAME: 3 = exact, 2 = dot-component prefix,
- * 1 = substring, 0 = no match. */
-int mpris_match_rank(const char *player, const char *name);
-
 /* Fill status, volume, title and artist from the player. Returns -1 when
  * the player cannot be reached. */
 int mpris_fetch_player_state(sd_bus *bus, MprisPlayer *p);

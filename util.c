@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <cJSON.h>
@@ -21,6 +22,24 @@ static void write_all(int fd, const char *buf, int n) {
         buf += w;
         n -= (int)w;
     }
+}
+
+/* 3 = exact, 2 = dot-component prefix, 1 = substring, 0 = no match */
+int name_match_rank(const char *candidate, const char *name) {
+    if (!name || !name[0])
+        return 3;
+    if (strcasecmp(candidate, name) == 0)
+        return 3;
+
+    size_t clen = strlen(candidate);
+    size_t nlen = strlen(name);
+    if (nlen < clen && strncasecmp(candidate, name, nlen) == 0 && candidate[nlen] == '.')
+        return 2;
+    if (clen < nlen && strncasecmp(name, candidate, clen) == 0 && name[clen] == '.')
+        return 2;
+    if (strcasestr(candidate, name))
+        return 1;
+    return 0;
 }
 
 float linear_to_perceptual(float linear) {

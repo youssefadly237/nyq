@@ -15,6 +15,12 @@ int pw_oneshot_mute(void);     /* toggle mute */
 int pw_oneshot_sink_next(void);
 int pw_oneshot_sink_prev(void);
 
+/* Per-app stream control. NAME matches the app/player name, VALUE is a
+ * level ("0.5", "+0.05", "-0.05") or a mute mode ("on", "off", "toggle"),
+ * NULL to just print the current state. */
+int pw_app_volume(const char *name, const char *value);
+int pw_app_mute(const char *name, const char *value);
+
 /* Parse SPA_PARAM_Route index/device/direction. Returns 0 on success. */
 int pw_parse_route(const struct spa_pod *param, uint32_t *index, uint32_t *device,
                    uint32_t *direction);

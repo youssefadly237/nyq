@@ -94,24 +94,6 @@ void mpris_short_name(const char *busname, char *buf, size_t len) {
         *dot = '\0';
 }
 
-/* 3 = exact, 2 = dot-component prefix, 1 = substring, 0 = no match */
-int mpris_match_rank(const char *player, const char *name) {
-    if (!name || !name[0])
-        return 3;
-    if (strcasecmp(player, name) == 0)
-        return 3;
-
-    size_t plen = strlen(player);
-    size_t nlen = strlen(name);
-    if (nlen < plen && strncasecmp(player, name, nlen) == 0 && player[nlen] == '.')
-        return 2;
-    if (plen < nlen && strncasecmp(name, player, plen) == 0 && name[plen] == '.')
-        return 2;
-    if (strcasestr(player, name))
-        return 1;
-    return 0;
-}
-
 /* List all MPRIS bus names. */
 static int list_names(sd_bus *bus, char names[][128], int max) {
     sd_bus_message *reply = NULL;
@@ -151,7 +133,7 @@ int mpris_resolve_player(sd_bus *bus, const char *name, char *buf, size_t len) {
 
     int best = 0;
     for (int i = 0; i < n; i++) {
-        int rank = mpris_match_rank(names[i] + strlen(MPRIS_PREFIX), name);
+        int rank = name_match_rank(names[i] + strlen(MPRIS_PREFIX), name);
         if (rank > best) {
             best = rank;
             s_copy(buf, len, names[i]);
@@ -170,7 +152,7 @@ int mpris_list_active_players(sd_bus *bus, const char *filter, MprisPlayer *out,
     int count = 0;
 
     for (int i = 0; i < n_names && count < max; i++) {
-        if (filter && mpris_match_rank(names[i] + strlen(MPRIS_PREFIX), filter) == 0)
+        if (filter && name_match_rank(names[i] + strlen(MPRIS_PREFIX), filter) == 0)
             continue;
 
         sd_bus_message *sreply = NULL;
@@ -539,7 +521,7 @@ static bool name_in_list(const char *name, const char *list, bool allow_any) {
     for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
         if (allow_any && strcmp(tok, "%any") == 0)
             return true;
-        if (mpris_match_rank(name, tok) > 0)
+        if (name_match_rank(name, tok) > 0)
             return true;
     }
     return false;
@@ -579,7 +561,7 @@ static int select_targets(sd_bus *bus, const MprisSelection *sel, char out[][128
         for (char *tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             for (int i = 0; i < n_names; i++) {
                 const char *suffix = names[i] + strlen(MPRIS_PREFIX);
-                if ((strcmp(tok, "%any") == 0 || mpris_match_rank(suffix, tok) > 0) &&
+                if ((strcmp(tok, "%any") == 0 || name_match_rank(suffix, tok) > 0) &&
                     !selection_ignored(sel, names[i]))
                     target_add(out, &n, max, names[i]);
             }
