@@ -4,10 +4,13 @@
 
 named after Nyquist Theorem
 
-A small daemon that monitors PipeWire audio sinks and MPRIS media players and
-exposes their state over a Unix socket as newline-delimited JSON.
+> [!NOTE]
+> Some changes, testing and review were AI-assisted.
 
-made for building status bars and other desktop widgets.
+One replacement for `playerctl`, `pw-cli`, `pw-mon` and friends: a small daemon
+that monitors PipeWire audio sinks and MPRIS media players and exposes their
+state over a Unix socket as newline-delimited JSON, with properly formatted
+output for status bars and desktop widgets.
 
 ## Dependencies
 
