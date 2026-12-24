@@ -52,6 +52,8 @@ nyq sink vol-down
 nyq sink mute
 nyq sink next      # cycle to next sink
 nyq sink prev      # cycle to previous sink
+nyq sink set-default NAME   # set the default sink by name
+nyq sink vol-set LEVEL      # set absolute level (0.0-1.0 or NN%)
 ```
 
 ### App commands
@@ -67,8 +69,9 @@ nyq app volume 0.5                     # set absolute level
 nyq app volume +0.05                   # relative
 nyq app volume spotify 0.5             # explicit player
 nyq app mute   [on|off|toggle]
-nyq app move   [NAME] SINK|next|prev   # move the stream (a sink named "next"
-                                       # needs its full name)
+nyq app move   [NAME] SINK             # move the stream to a sink by name
+nyq app move   [NAME] --next|--prev    # cycle the stream to another sink
+nyq app move   [NAME] --default        # move the stream to the default sink
 nyq cycle-next|cycle-prev              # focus the next/previous app
 nyq focus NAME                         # focus an app by name
 ```

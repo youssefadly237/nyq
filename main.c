@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 
 #include "pw.h"
+#include "util.h"
 #include "mpris.h"
 #include "daemon.h"
 #include "sock.h"
@@ -18,11 +19,12 @@ static void usage(void) {
             "  listen [--type sink|player] [--player NAME] [--event KIND,...]\n"
             "         [--snapshot] [--reconnect]\n"
             "\n"
-            "  sink status|vol-up|vol-down|mute|next|prev\n"
+            "  sink status|vol-up|vol-down|vol-set LEVEL|mute|next|prev\n"
+            "  sink set-default NAME\n"
             "\n"
             "  app volume [NAME] [LEVEL|+/-DELTA]\n"
             "  app mute [NAME] [on|off|toggle]\n"
-            "  app move [NAME] SINK\n"
+            "  app move [NAME] SINK|--next|--prev|--default\n"
             "  (NAME defaults to the focused app)\n"
             "\n"
             "  cycle-next|cycle-prev\n"
@@ -53,19 +55,29 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-static int cmd_daemon_request(const char *request)
+/* Returns 0 on success (reply printed), 1 on daemon error reply,
+ * -1 when the daemon is unreachable (caller falls back). */
+static int try_daemon(const char *request)
 {
     char reply[8192];
-    if (sock_daemon_request(request, reply, sizeof(reply)) < 0) {
-        fprintf(stderr, "nyq: daemon not running\n");
-        return 1;
-    }
+    if (sock_daemon_request(request, reply, sizeof(reply)) < 0)
+        return -1;
     if (strstr(reply, "\"error\"")) {
         fprintf(stderr, "%s\n", reply);
         return 1;
     }
     puts(reply);
     return 0;
+}
+
+static int cmd_daemon_request(const char *request)
+{
+    int r = try_daemon(request);
+    if (r < 0) {
+        fprintf(stderr, "nyq: daemon not running\n");
+        return 1;
+    }
+    return r;
 }
 
 static int cmd_listen(int argc, char *argv[]) {
@@ -129,6 +141,23 @@ static int cmd_sink(int argc, char *argv[]) {
     }
 
     const char *verb = argv[2];
+    bool needs_arg = strcmp(verb, "set-default") == 0 || strcmp(verb, "vol-set") == 0;
+    if (needs_arg && argc < 4) {
+        fprintf(stderr, "nyq: sink %s needs an argument\n", verb);
+        return 1;
+    }
+
+    {
+        char request[320];
+        if (needs_arg)
+            snprintf(request, sizeof(request), "sink %s %s\n", verb, argv[3]);
+        else
+            snprintf(request, sizeof(request), "sink %s\n", verb);
+        int r = try_daemon(request);
+        if (r >= 0)
+            return r;
+    }
+
     if (strcmp(verb, "status") == 0)
         return pw_oneshot_status();
     if (strcmp(verb, "vol-up") == 0)
@@ -141,6 +170,16 @@ static int cmd_sink(int argc, char *argv[]) {
         return pw_oneshot_sink_next();
     if (strcmp(verb, "prev") == 0)
         return pw_oneshot_sink_prev();
+    if (strcmp(verb, "set-default") == 0)
+        return pw_oneshot_sink_set_default(argv[3]);
+    if (strcmp(verb, "vol-set") == 0) {
+        float level = volume_parse_level(argv[3]);
+        if (level < 0) {
+            fprintf(stderr, "nyq: invalid level '%s'\n", argv[3]);
+            return 1;
+        }
+        return pw_oneshot_vol_set(level);
+    }
 
     fprintf(stderr, "nyq: unknown sink command: %s\n", verb);
     return 1;
@@ -190,32 +229,67 @@ static int cmd_app(int argc, char *argv[]) {
             value = a2;
         }
     } else if (strcmp(verb, "move") == 0) {
-        if (a2) {
-            name = a1;
-            value = a2;
-        } else {
-            value = a1;
+        const char *pos[2] = {NULL, NULL};
+        int npos = 0;
+        const char *args[2] = {a1, a2};
+        for (int i = 0; i < 2; i++) {
+            if (!args[i])
+                continue;
+            if (strcmp(args[i], "--next") == 0 || strcmp(args[i], "--prev") == 0 ||
+                strcmp(args[i], "--default") == 0)
+                value = args[i];
+            else if (npos < 2)
+                pos[npos++] = args[i];
+        }
+        if (value && npos > 1) {
+            fprintf(stderr, "nyq: app move: sink argument with %s\n", value);
+            return 1;
         }
         if (!value) {
-            fprintf(stderr, "nyq: app move needs a sink\n");
-            return 1;
+            if (!pos[0]) {
+                fprintf(stderr, "nyq: app move needs a sink\n");
+                return 1;
+            }
+            value = pos[0];
+            name = pos[1];
+            if (name && !value) {
+                name = NULL;
+            }
+            if (npos == 2) {
+                name = pos[0];
+                value = pos[1];
+            }
+        } else {
+            name = pos[0];
         }
     } else {
         fprintf(stderr, "nyq: unknown app command: %s\n", verb);
         return 1;
     }
 
-    char focused[256] = {0};
-    if (!name) {
-        if (sock_query_focused_app(focused, sizeof(focused)) < 0) {
+    {
+        const char *op = strcmp(verb, "volume") == 0    ? "app-volume"
+                         : strcmp(verb, "mute") == 0    ? "app-mute"
+                                                        : "app-move";
+        const char *arg = value;
+        if (strcmp(verb, "mute") == 0) {
+            if (value && (strcmp(value, "on") == 0 || strcmp(value, "1") == 0))
+                arg = "on";
+            else if (value && (strcmp(value, "off") == 0 || strcmp(value, "0") == 0))
+                arg = "off";
+            else
+                arg = "toggle";
+        }
+        char request[512];
+        snprintf(request, sizeof(request), "%s %s %s\n", op, name ? name : "-",
+                 arg ? arg : "");
+        int r = try_daemon(request);
+        if (r >= 0)
+            return r;
+        if (!name) {
             fprintf(stderr, "nyq: daemon not running (needed for the focused app)\n");
             return 1;
         }
-        name = focused;
-    }
-    if (!name[0]) {
-        fprintf(stderr, "nyq: no focused player\n");
-        return 1;
     }
 
     if (strcmp(verb, "volume") == 0) {
@@ -224,10 +298,12 @@ static int cmd_app(int argc, char *argv[]) {
         return pw_app_volume(name, has_value, relative, has_value ? strtod(value, NULL) : 0);
     }
     if (strcmp(verb, "move") == 0) {
-        if (strcmp(value, "--next") == 0 || strcmp(value, "next") == 0)
+        if (strcmp(value, "--next") == 0)
             return pw_app_move(name, +1, NULL);
-        if (strcmp(value, "--prev") == 0 || strcmp(value, "prev") == 0)
+        if (strcmp(value, "--prev") == 0)
             return pw_app_move(name, -1, NULL);
+        if (strcmp(value, "--default") == 0)
+            return pw_app_move(name, 2, NULL);
         return pw_app_move(name, 0, value);
     }
 

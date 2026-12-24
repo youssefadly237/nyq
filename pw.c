@@ -155,6 +155,8 @@ typedef enum {
     PW_CMD_MUTE,
     PW_CMD_SINK_NEXT,
     PW_CMD_SINK_PREV,
+    PW_CMD_SINK_SET_DEFAULT,
+    PW_CMD_VOL_SET,
     PW_CMD_APP_VOLUME,
     PW_CMD_APP_MUTE,
     PW_CMD_APP_MOVE,
@@ -607,6 +609,25 @@ static void start_params(PwState *s) {
 
 /* Sink cycling */
 
+static void sink_apply_default(PwState *s, const char *new_name)
+{
+    cJSON *meta = cJSON_CreateObject();
+    cJSON_AddStringToObject(meta, "name", new_name);
+    char *value = cJSON_PrintUnformatted(meta);
+    cJSON_Delete(meta);
+    if (value) {
+        pw_metadata_set_property(s->metadata, PW_ID_CORE, "default.audio.sink", "Spa:String:JSON",
+                                 value);
+        pw_metadata_set_property(s->metadata, PW_ID_CORE, "default.configured.audio.sink",
+                                 "Spa:String:JSON", value);
+        cJSON_free(value);
+    }
+
+    s_copy(s->move_sink_label, sizeof(s->move_sink_label), new_name);
+    s->phase = PHASE_WAIT_MOVE;
+    s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+}
+
 static void do_sink_cycle(PwState *s, int dir) {
     const char *wanted = effective_sink(s);
     if (s->n_sinks == 0) {
@@ -625,23 +646,29 @@ static void do_sink_cycle(PwState *s, int dir) {
     }
 
     int next = cur < 0 ? (dir > 0 ? 0 : s->n_sinks - 1) : (cur + dir + s->n_sinks) % s->n_sinks;
-    const char *new_name = s->sinks[next].name;
+    sink_apply_default(s, s->sinks[next].name);
+}
 
-    cJSON *meta = cJSON_CreateObject();
-    cJSON_AddStringToObject(meta, "name", new_name);
-    char *value = cJSON_PrintUnformatted(meta);
-    cJSON_Delete(meta);
-    if (value) {
-        pw_metadata_set_property(s->metadata, PW_ID_CORE, "default.audio.sink", "Spa:String:JSON",
-                                 value);
-        pw_metadata_set_property(s->metadata, PW_ID_CORE, "default.configured.audio.sink",
-                                 "Spa:String:JSON", value);
-        cJSON_free(value);
+static void do_sink_set_default(PwState *s)
+{
+    int best = 0;
+    const char *pick = NULL;
+    for (int i = 0; i < s->n_sinks; i++) {
+        int r1 = name_match_rank(s->sinks[i].name, s->move_sink);
+        int r2 = name_match_rank(s->sinks[i].nick, s->move_sink);
+        int rank = r1 > r2 ? r1 : r2;
+        if (rank > best) {
+            best = rank;
+            pick = s->sinks[i].name;
+        }
     }
-
-    s_copy(s->move_sink_label, sizeof(s->move_sink_label), new_name);
-    s->phase = PHASE_WAIT_MOVE;
-    s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+    if (!pick) {
+        fprintf(stderr, "nyq: no sink matching '%s'\n", s->move_sink);
+        s->error = -1;
+        pw_main_loop_quit(s->loop);
+        return;
+    }
+    sink_apply_default(s, pick);
 }
 
 /* Route set helper - mirrors pulse-server exactly */
@@ -755,12 +782,25 @@ static void finish(PwState *s) {
         do_sink_cycle(s, -1);
         return;
     }
+    if (s->cmd == PW_CMD_SINK_SET_DEFAULT) {
+        do_sink_set_default(s);
+        return;
+    }
 
     bool via_route = (s->device != NULL && s->card_device >= 0 && s->route_index >= 0);
 
-    if (s->cmd == PW_CMD_VOL_UP || s->cmd == PW_CMD_VOL_DOWN) {
-        int delta = (s->cmd == PW_CMD_VOL_UP) ? +5 : -5;
-        float new_level = volume_step(s->level, delta);
+    if (s->cmd == PW_CMD_VOL_UP || s->cmd == PW_CMD_VOL_DOWN || s->cmd == PW_CMD_VOL_SET) {
+        float new_level;
+        if (s->cmd == PW_CMD_VOL_SET) {
+            new_level = (float)s->app_value;
+            if (new_level > 1.0f)
+                new_level = 1.0f;
+            if (new_level < 0.0f)
+                new_level = 0.0f;
+        } else {
+            int delta = (s->cmd == PW_CMD_VOL_UP) ? +5 : -5;
+            new_level = volume_step(s->level, delta);
+        }
         float new_linear = perceptual_to_linear(new_level);
 
         /* Channel count comes from the server. */
@@ -894,7 +934,7 @@ static void do_app_move(PwState *s) {
     uint32_t sink_id = 0;
     const char *sink_label = "";
 
-    if (s->direction != 0 && s->n_sinks > 0) {
+    if ((s->direction == 1 || s->direction == -1) && s->n_sinks > 0) {
         /* base the cycle on the sink the stream is currently linked to */
         uint32_t current = pw_link_map_target(&s->links, stream_id);
         int cur = -1;
@@ -906,7 +946,7 @@ static void do_app_move(PwState *s) {
         sink_label = s->sinks[pick].nick[0] ? s->sinks[pick].nick : s->sinks[pick].name;
         sink_best = 3;
     } else {
-        if (strcmp(s->move_sink, "default") == 0) {
+        if (s->direction == 2) {
             const char *def = effective_sink(s);
             if (!def && s->phase != PHASE_WAIT_METADATA) {
                 /* metadata snapshot has not landed yet; retry after it */
@@ -1042,7 +1082,8 @@ static int pw_run(PwCmd cmd, const AppArgs *app) {
 
     if (cmd == PW_CMD_APP_MOVE)
         s.emit_done = emit_move;
-    else if (cmd == PW_CMD_SINK_NEXT || cmd == PW_CMD_SINK_PREV)
+    else if (cmd == PW_CMD_SINK_NEXT || cmd == PW_CMD_SINK_PREV ||
+             cmd == PW_CMD_SINK_SET_DEFAULT)
         s.emit_done = emit_sink_switch;
 
     pw_init(NULL, NULL);
@@ -1121,6 +1162,14 @@ int pw_oneshot_sink_next(void) {
 }
 int pw_oneshot_sink_prev(void) {
     return pw_run(PW_CMD_SINK_PREV, NULL);
+}
+int pw_oneshot_sink_set_default(const char *name) {
+    AppArgs app = {.sink = name};
+    return pw_run(PW_CMD_SINK_SET_DEFAULT, &app);
+}
+int pw_oneshot_vol_set(float level) {
+    AppArgs app = {.value = level};
+    return pw_run(PW_CMD_VOL_SET, &app);
 }
 int pw_app_volume(const char *name, bool has_value, bool relative, double value) {
     AppArgs app = {.name = name, .has_value = has_value, .relative = relative, .value = value};

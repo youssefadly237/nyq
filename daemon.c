@@ -1613,8 +1613,50 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
             reply = json_line(root);
             cJSON_Delete(root);
         }
+    } else if (strcmp(sub, "set-default") == 0) {
+        const char *arg = strtok_r(NULL, " \t\r\n", &save);
+        if (!arg) {
+            reply = daemon_focus_error("set-default needs a name");
+        } else {
+            int best = 0;
+            const char *new_name = NULL;
+            for (int i = 0; i < d->n_sinks; i++) {
+                if (d->sinks[i].base.id == 0)
+                    continue;
+                int r1 = name_match_rank(d->sinks[i].name, arg);
+                int r2 = name_match_rank(d->sinks[i].nick, arg);
+                int rank = r1 > r2 ? r1 : r2;
+                if (rank > best) {
+                    best = rank;
+                    new_name = d->sinks[i].name;
+                }
+            }
+            if (!new_name || !d->metadata) {
+                reply = daemon_focus_error(!d->metadata ? "no default metadata"
+                                                        : "no matching sink");
+            } else {
+                cJSON *meta = cJSON_CreateObject();
+                cJSON_AddStringToObject(meta, "name", new_name);
+                char *value = cJSON_PrintUnformatted(meta);
+                cJSON_Delete(meta);
+                if (value) {
+                    pw_metadata_set_property(d->metadata, PW_ID_CORE, "default.audio.sink",
+                                             "Spa:String:JSON", value);
+                    pw_metadata_set_property(d->metadata, PW_ID_CORE,
+                                             "default.configured.audio.sink", "Spa:String:JSON",
+                                             value);
+                    cJSON_free(value);
+                }
+                cJSON *root = cJSON_CreateObject();
+                cJSON_AddStringToObject(root, "type", "sink-switch");
+                cJSON_AddBoolToObject(root, "reply", true);
+                cJSON_AddStringToObject(root, "name", new_name);
+                reply = json_line(root);
+                cJSON_Delete(root);
+            }
+        }
     } else if (strcmp(sub, "vol-up") == 0 || strcmp(sub, "vol-down") == 0 ||
-               strcmp(sub, "mute") == 0) {
+               strcmp(sub, "vol-set") == 0 || strcmp(sub, "mute") == 0) {
         DaemonSink *sk = daemon_default_sink(d);
         if (!sk) {
             reply = daemon_focus_error("no default sink");
@@ -1629,26 +1671,39 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
             reply = json_line(root);
             cJSON_Delete(root);
         } else {
-            int delta = sub[4] == 'u' ? +5 : -5;
-            float new_level = volume_step(sk->base.level, delta);
-            float linear = perceptual_to_linear(new_level);
-            uint32_t n_ch = sk->base.n_channels;
-            if (sk->device && sk->card_device >= 0 && sk->route_index >= 0) {
-                float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
-                if (vols) {
-                    for (uint32_t i = 0; i < n_ch; i++)
-                        vols[i] = linear;
-                    daemon_set_sink_route(sk, vols, n_ch, false, true, false);
-                    free(vols);
+            float new_level;
+            bool ok = true;
+            if (strcmp(sub, "vol-set") == 0) {
+                const char *arg = strtok_r(NULL, " \t\r\n", &save);
+                new_level = arg ? volume_parse_level(arg) : -1;
+                if (new_level < 0) {
+                    reply = daemon_focus_error("vol-set needs a level");
+                    ok = false;
                 }
-            } else if (sk->base.node) {
-                daemon_set_node_volume(sk->base.node, n_ch, linear);
+            } else {
+                int delta = sub[4] == 'u' ? +5 : -5;
+                new_level = volume_step(sk->base.level, delta);
             }
-            sk->base.level = new_level;
-            cJSON *root = sink_to_json(sk, true);
-            cJSON_AddBoolToObject(root, "reply", true);
-            reply = json_line(root);
-            cJSON_Delete(root);
+            if (ok) {
+                float linear = perceptual_to_linear(new_level);
+                uint32_t n_ch = sk->base.n_channels;
+                if (sk->device && sk->card_device >= 0 && sk->route_index >= 0) {
+                    float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
+                    if (vols) {
+                        for (uint32_t i = 0; i < n_ch; i++)
+                            vols[i] = linear;
+                        daemon_set_sink_route(sk, vols, n_ch, false, true, false);
+                        free(vols);
+                    }
+                } else if (sk->base.node) {
+                    daemon_set_node_volume(sk->base.node, n_ch, linear);
+                }
+                sk->base.level = new_level;
+                cJSON *root = sink_to_json(sk, true);
+                cJSON_AddBoolToObject(root, "reply", true);
+                reply = json_line(root);
+                cJSON_Delete(root);
+            }
         }
     } else {
         reply = daemon_focus_error("unknown sink command");
@@ -1711,9 +1766,9 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
                                 volume_icon(st->base.level, st->base.muted));
     } else {
         int dir = 0;
-        if (arg && strcmp(arg, "next") == 0)
+        if (arg && strcmp(arg, "--next") == 0)
             dir = +1;
-        else if (arg && strcmp(arg, "prev") == 0)
+        else if (arg && strcmp(arg, "--prev") == 0)
             dir = -1;
 
         DaemonSink *sk = NULL;
@@ -1739,7 +1794,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
             }
             if (pick >= 0)
                 sk = &d->sinks[pick];
-        } else if (arg && strcmp(arg, "default") == 0) {
+        } else if (arg && strcmp(arg, "--default") == 0) {
             sk = daemon_default_sink(d);
         } else if (arg) {
             int best = 0;

@@ -60,6 +60,28 @@ float perceptual_to_linear(float perceptual) {
     return perceptual * perceptual * perceptual;
 }
 
+float volume_parse_level(const char *s)
+{
+    if (!s || !s[0])
+        return -1;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s)
+        return -1;
+    if (*end == '%') {
+        if (end[1] != '\0')
+            return -1;
+        v /= 100.0;
+    } else if (*end != '\0') {
+        return -1;
+    }
+    if (v < 0.0)
+        v = 0.0;
+    if (v > 1.0)
+        v = 1.0;
+    return (float)v;
+}
+
 float volume_step(float level, int delta) {
     int pct = (int)roundf(level * 100.0f);
 

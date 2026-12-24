@@ -16,6 +16,8 @@ int pw_oneshot_vol_down(void); /* volume -5% */
 int pw_oneshot_mute(void);     /* toggle mute */
 int pw_oneshot_sink_next(void);
 int pw_oneshot_sink_prev(void);
+int pw_oneshot_sink_set_default(const char *name);
+int pw_oneshot_vol_set(float level);
 
 /* Per-app stream control. NAME matches an app/player name; the caller
  * resolves the focused player when it omits one.

@@ -46,6 +46,9 @@ float perceptual_to_linear(float perceptual); /* v^3  */
 /* Snap level (0.0-1.0 perceptual) to nearest 5% step, apply delta (+5 or -5) */
 float volume_step(float level, int delta);
 
+/* Parse a level ("0.5" or "50%") clamped to 0.0-1.0, or -1 on failure. */
+float volume_parse_level(const char *s);
+
 /* Icon name for current volume state */
 const char *volume_icon(float level, bool muted);
 
