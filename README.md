@@ -54,7 +54,9 @@ nyq sink prev      # cycle to previous sink
 ### App commands
 
 `NAME` matches an app's stream by its app/player name (e.g. `spotify`, `brave`,
-`mpv`) and defaults to the focused player.
+`mpv`) and defaults to the focused app, resolved by the daemon. Sink and app
+commands are applied by the daemon when it is running and fall back to direct
+PipeWire one-shots otherwise; unnamed app/player verbs require the daemon.
 
 ```bash
 nyq app volume                         # print the focused stream's volume/mute
@@ -64,7 +66,8 @@ nyq app volume spotify 0.5             # explicit player
 nyq app mute   [on|off|toggle]
 nyq app move   [NAME] SINK|next|prev   # move the stream (a sink named "next"
                                        # needs its full name)
-nyq app cycle-next|cycle-prev          # focus the next/previous stream
+nyq cycle-next|cycle-prev              # focus the next/previous app
+nyq focus NAME                         # focus an app by name
 ```
 
 ### Player commands
@@ -75,8 +78,8 @@ Player commands accept selection options anywhere after `player`:
 - `--ignore-player=LIST` - exclude these players
 - `--all-players` - act on every selected player instead of just the first
 
-Without `--player`, the focused player (from `nyq.state`) is preferred, then any
-other player.
+Without `--player`, the focused app's player (resolved by the daemon) is
+preferred, then any other player.
 
 `--format=TEMPLATE` replaces the JSON output with a rendered line. Variables are
 the fields of the command's JSON output (metadata keys for `metadata`), with the
@@ -108,7 +111,6 @@ nyq player loop        [None|Track|Playlist]
 nyq player shuffle     [on|off]
 nyq player open        URI
 nyq player metadata    [KEY...]
-nyq player cycle-next  # also: cycle-prev
 ```
 
 ## Event format
@@ -230,9 +232,8 @@ Emitted when an MPRIS player disconnects.
 { "type": "player-switch", "name": "spotify" }
 ```
 
-Emitted when the focused player changes (via
-`player-cycle-next`/`player-cycle-prev`, or when the focused player disconnects
-and another exists).
+Emitted when the focused player changes (via `cycle-next`/`cycle-prev`/`focus`,
+or when the focused player disconnects and another exists).
 
 **Player list (player-status):**
 

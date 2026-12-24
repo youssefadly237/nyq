@@ -67,5 +67,13 @@ int sock_client_connect(void);
 void sock_client_listen(int fd, const char *type_filter, const char *player_filter,
                         const char *event_filter, bool snapshot);
 
+/* Ask the daemon for the focused app name (focused stream, else focused
+ * player) from one snapshot. Returns 0 on success, -1 if unavailable. */
+int sock_query_focused_app(char *buf, size_t len);
+
+/* Send one request line to the daemon and read one reply line.
+ * Returns 0 on success, -1 if the daemon is unreachable. */
+int sock_daemon_request(const char *request, char *reply, size_t len);
+
 /* Clean up lock file (called on daemon exit) */
 void sock_cleanup(void);

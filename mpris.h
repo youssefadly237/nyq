@@ -36,8 +36,6 @@ int mpris_oneshot_loop(const MprisSelection *sel, const char *mode);
 int mpris_oneshot_shuffle(const MprisSelection *sel, const char *mode);
 int mpris_oneshot_open(const MprisSelection *sel, const char *uri);
 int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *args);
-int mpris_oneshot_cycle_next(void);
-int mpris_oneshot_cycle_prev(void);
 
 void mpris_set_format(const char *fmt);
 
@@ -93,16 +91,6 @@ int mpris_resolve_pid(sd_bus *bus, MprisPlayer *p);
  * one-shot player list. */
 void mpris_player_add_json(cJSON *root, const MprisPlayer *p);
 
-/* Path to the focused-player state file ($XDG_RUNTIME_DIR/nyq.state),
- * or NULL when XDG_RUNTIME_DIR is unset. */
-const char *mpris_state_path(void);
-
-/* Write the focused player ("" for none) to the state file. No-op when
- * XDG_RUNTIME_DIR is unset. */
-void mpris_state_write(const char *player_name);
-
-/* Read the focused player, newline stripped, into buf. */
-void mpris_state_read(char *buf, int len);
 
 /* "org.mpris.MediaPlayer2.brave.instance84347" -> "brave" */
 void mpris_short_name(const char *busname, char *buf, size_t len);

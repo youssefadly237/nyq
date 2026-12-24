@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 
 #include <cJSON.h>
@@ -351,4 +352,115 @@ void sock_client_listen(int fd, const char *type_filter, const char *player_filt
             }
         }
     }
+}
+
+static int read_line(int fd, char *buf, size_t cap)
+{
+    size_t n = 0;
+    while (n + 1 < cap) {
+        char c;
+        if (read(fd, &c, 1) <= 0)
+            return -1;
+        if (c == '\n')
+            break;
+        buf[n++] = c;
+    }
+    buf[n] = '\0';
+    return (int)n;
+}
+
+static int connect_timeout(void)
+{
+    int fd = sock_client_connect();
+    if (fd < 0)
+        return -1;
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+int sock_daemon_request(const char *request, char *reply, size_t len)
+{
+    reply[0] = '\0';
+    int fd = connect_timeout();
+    if (fd < 0)
+        return -1;
+    if (write(fd, request, strlen(request)) < 0) {
+        close(fd);
+        return -1;
+    }
+    char *line = malloc(8192);
+    if (!line) {
+        close(fd);
+        return -1;
+    }
+    int rc = -1;
+    while (read_line(fd, line, 8192) >= 0) {
+        if (strstr(line, "\"reply\":true")) {
+            snprintf(reply, len, "%s", line);
+            rc = 0;
+            break;
+        }
+    }
+    free(line);
+    close(fd);
+    return rc;
+}
+
+int sock_query_focused_app(char *buf, size_t len)
+{
+    buf[0] = '\0';
+    int fd = connect_timeout();
+    if (fd < 0)
+        return -1;
+
+    const char request[] = "snapshot\n";
+    if (write(fd, request, sizeof(request) - 1) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    char *line = malloc(65536);
+    if (!line) {
+        close(fd);
+        return -1;
+    }
+
+    int found = -1;
+    while (read_line(fd, line, 65536) >= 0) {
+        cJSON *root = cJSON_Parse(line);
+        if (!root || !cJSON_GetObjectItemCaseSensitive(root, "changed")) {
+            cJSON_Delete(root);
+            continue;
+        }
+
+        const char *name = NULL;
+        cJSON *streams = cJSON_GetObjectItemCaseSensitive(root, "streams");
+        if (cJSON_IsArray(streams)) {
+            cJSON *it;
+            cJSON_ArrayForEach(it, streams) {
+                cJSON *f = cJSON_GetObjectItemCaseSensitive(it, "focused");
+                cJSON *nm = cJSON_GetObjectItemCaseSensitive(it, "name");
+                if (f && cJSON_IsTrue(f) && nm && cJSON_IsString(nm)) {
+                    name = nm->valuestring;
+                    break;
+                }
+            }
+        }
+        if (!name) {
+            cJSON *fp = cJSON_GetObjectItemCaseSensitive(root, "focused-player");
+            if (fp && cJSON_IsString(fp))
+                name = fp->valuestring;
+        }
+        if (name && name[0]) {
+            snprintf(buf, len, "%s", name);
+            found = 0;
+        }
+        cJSON_Delete(root);
+        break;
+    }
+
+    free(line);
+    close(fd);
+    return found;
 }

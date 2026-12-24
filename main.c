@@ -23,8 +23,10 @@ static void usage(void) {
             "  app volume [NAME] [LEVEL|+/-DELTA]\n"
             "  app mute [NAME] [on|off|toggle]\n"
             "  app move [NAME] SINK\n"
-            "  app cycle-next|cycle-prev\n"
-            "  (NAME defaults to the focused player)\n"
+            "  (NAME defaults to the focused app)\n"
+            "\n"
+            "  cycle-next|cycle-prev\n"
+            "  focus NAME\n"
             "\n"
             "  player [--player=LIST] [--ignore-player=LIST] [--all-players] <verb> [args]\n"
             "         [--format=TEMPLATE]\n"
@@ -42,7 +44,6 @@ static void usage(void) {
             "    shuffle [on|off]\n"
             "    open URI\n"
             "    metadata [KEY...]\n"
-            "    cycle-next|cycle-prev\n"
             "\n"
             "LIST is a comma-separated player list; %%any matches the rest.\n");
 }
@@ -52,26 +53,19 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-/* Tell a running daemon that shared state changed so it re-broadcasts.
- * Half-close and wait for the daemon to drop us: closing right after the
- * write makes the daemon's initial-state write fail and it would discard
- * our request with the fd. */
-static void notify_daemon_refresh(void) {
-    int fd = sock_client_connect();
-    if (fd < 0)
-        return;
-
-    const char msg[] = "refresh\n";
-    if (write(fd, msg, sizeof(msg) - 1) < 0) {
-        close(fd);
-        return;
+static int cmd_daemon_request(const char *request)
+{
+    char reply[8192];
+    if (sock_daemon_request(request, reply, sizeof(reply)) < 0) {
+        fprintf(stderr, "nyq: daemon not running\n");
+        return 1;
     }
-    shutdown(fd, SHUT_WR);
-
-    char buf[64];
-    while (read(fd, buf, sizeof(buf)) > 0) {
+    if (strstr(reply, "\"error\"")) {
+        fprintf(stderr, "%s\n", reply);
+        return 1;
     }
-    close(fd);
+    puts(reply);
+    return 0;
 }
 
 static int cmd_listen(int argc, char *argv[]) {
@@ -176,13 +170,6 @@ static int cmd_app(int argc, char *argv[]) {
     const char *a1 = argc >= 4 ? argv[3] : NULL;
     const char *a2 = argc >= 5 ? argv[4] : NULL;
 
-    if (strcmp(verb, "cycle-next") == 0 || strcmp(verb, "cycle-prev") == 0) {
-        int r = pw_app_cycle(strcmp(verb, "cycle-next") == 0 ? +1 : -1);
-        if (r == 0)
-            notify_daemon_refresh();
-        return r;
-    }
-
     const char *name = NULL;
     const char *value = NULL;
 
@@ -220,9 +207,10 @@ static int cmd_app(int argc, char *argv[]) {
 
     char focused[256] = {0};
     if (!name) {
-        /* the cycled stream wins, then the focused player */
-        if (pw_focused_stream(focused, sizeof(focused)) < 0)
-            mpris_state_read(focused, sizeof(focused));
+        if (sock_query_focused_app(focused, sizeof(focused)) < 0) {
+            fprintf(stderr, "nyq: daemon not running (needed for the focused app)\n");
+            return 1;
+        }
         name = focused;
     }
     if (!name[0]) {
@@ -326,11 +314,6 @@ static int cmd_player(int argc, char *argv[]) {
         return mpris_oneshot_open(&sel, a1);
     if (strcmp(verb, "metadata") == 0)
         return mpris_oneshot_metadata(&sel, nrest - 1, rest + 1);
-    if (strcmp(verb, "cycle-next") == 0)
-        return mpris_oneshot_cycle_next();
-    if (strcmp(verb, "cycle-prev") == 0)
-        return mpris_oneshot_cycle_prev();
-
     fprintf(stderr, "nyq: unknown player command: %s\n", verb);
     return 1;
 }
@@ -350,6 +333,19 @@ int main(int argc, char *argv[]) {
     }
     if (strcmp(cmd, "listen") == 0)
         return cmd_listen(argc, argv);
+    if (strcmp(cmd, "cycle-next") == 0)
+        return cmd_daemon_request("cycle-next\n");
+    if (strcmp(cmd, "cycle-prev") == 0)
+        return cmd_daemon_request("cycle-prev\n");
+    if (strcmp(cmd, "focus") == 0) {
+        if (argc < 3) {
+            usage();
+            return 1;
+        }
+        char request[320];
+        snprintf(request, sizeof(request), "focus %s\n", argv[2]);
+        return cmd_daemon_request(request);
+    }
     if (strcmp(cmd, "sink") == 0)
         return cmd_sink(argc, argv);
     if (strcmp(cmd, "player") == 0)

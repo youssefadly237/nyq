@@ -1,4 +1,6 @@
 #include "mpris.h"
+#include "pw.h"
+#include "sock.h"
 #include "util.h"
 #include "format.h"
 
@@ -40,45 +42,6 @@ static void mpris_emit(cJSON *root) {
     }
     emit_json(STDOUT_FILENO, root);
     cJSON_Delete(root);
-}
-
-/* State file */
-
-const char *mpris_state_path(void) {
-    static char path[256];
-    if (path[0])
-        return path;
-    if (runtime_file_path(path, sizeof(path), "nyq.state") < 0)
-        return NULL;
-    return path;
-}
-
-void mpris_state_write(const char *player_name) {
-    const char *path = mpris_state_path();
-    if (!path)
-        return;
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return;
-    fprintf(f, "%s\n", player_name ? player_name : "");
-    fclose(f);
-}
-
-void mpris_state_read(char *buf, int len) {
-    buf[0] = '\0';
-    const char *path = mpris_state_path();
-    if (!path)
-        return;
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return;
-    if (fgets(buf, len, f)) {
-        /* strip newline */
-        int l = strlen(buf);
-        if (l > 0 && buf[l - 1] == '\n')
-            buf[l - 1] = '\0';
-    }
-    fclose(f);
 }
 
 void mpris_short_name(const char *busname, char *buf, size_t len) {
@@ -502,8 +465,6 @@ typedef enum {
     MPRIS_CMD_LOOP,
     MPRIS_CMD_SHUFFLE,
     MPRIS_CMD_OPEN,
-    MPRIS_CMD_CYCLE_NEXT,
-    MPRIS_CMD_CYCLE_PREV,
 } MprisCmd;
 
 /* Selection */
@@ -565,13 +526,15 @@ static int select_targets(sd_bus *bus, const MprisSelection *sel, char out[][128
             }
         }
     } else {
-        char focused[64] = {0};
-        mpris_state_read(focused, sizeof(focused));
-        for (int i = 0; i < n_names; i++) {
-            char pname[64];
-            mpris_short_name(names[i], pname, sizeof(pname));
-            if (focused[0] && strcmp(pname, focused) == 0 && selection_matches(sel, names[i]))
-                target_add(out, &n, max, names[i]);
+        char focused[256] = {0};
+
+        if (sock_query_focused_app(focused, sizeof(focused)) == 0) {
+            for (int i = 0; i < n_names; i++) {
+                char pname[64];
+                mpris_short_name(names[i], pname, sizeof(pname));
+                if (strcasecmp(pname, focused) == 0 && selection_matches(sel, names[i]))
+                    target_add(out, &n, max, names[i]);
+            }
         }
         for (int i = 0; i < n_names; i++)
             if (selection_matches(sel, names[i]))
@@ -816,54 +779,12 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
         return -1;
     }
 
-    if (cmd == MPRIS_CMD_CYCLE_NEXT || cmd == MPRIS_CMD_CYCLE_PREV) {
-        MprisPlayer players[MPRIS_MAX_PLAYERS];
-        int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
-
-        if (n == 0) {
-            emit_stopped();
-            sd_bus_unref(bus);
-            return 0;
-        }
-
-        char cur[64] = {0};
-        mpris_state_read(cur, sizeof(cur));
-
-        int cur_idx = -1;
-        for (int i = 0; i < n; i++) {
-            if (strcmp(players[i].shortname, cur) == 0) {
-                cur_idx = i;
-                break;
-            }
-        }
-
-        int dir = (cmd == MPRIS_CMD_CYCLE_NEXT) ? +1 : -1;
-        int next_idx;
-        if (cur_idx < 0)
-            next_idx = dir > 0 ? 0 : n - 1;
-        else
-            next_idx = (cur_idx + dir + n) % n;
-
-        mpris_state_write(players[next_idx].shortname);
-        emit_state(bus, players[next_idx].busname, players[next_idx].shortname);
-
-        sd_bus_message *m = NULL;
-        r = sd_bus_message_new_signal(bus, &m, "/org/nyq/player", "org.nyq", "PlayerSwitched");
-        if (r >= 0) {
-            sd_bus_message_append(m, "s", players[next_idx].shortname);
-            sd_bus_send(bus, m, NULL);
-            sd_bus_message_unref(m);
-        }
-        sd_bus_unref(bus);
-        return 0;
-    }
-
     if (cmd == MPRIS_CMD_STATUS) {
         MprisPlayer players[MPRIS_MAX_PLAYERS];
         int n = mpris_list_active_players(bus, NULL, players, MPRIS_MAX_PLAYERS);
 
-        char focused[64] = {0};
-        mpris_state_read(focused, sizeof(focused));
+        char focused[256] = {0};
+        sock_query_focused_app(focused, sizeof(focused));
 
         cJSON *arr = cJSON_CreateArray();
         for (int i = 0; i < n; i++) {
@@ -873,7 +794,7 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
 
             cJSON *item = cJSON_CreateObject();
             mpris_player_add_json(item, &players[i]);
-            cJSON_AddBoolToObject(item, "focused", strcmp(players[i].shortname, focused) == 0);
+            cJSON_AddBoolToObject(item, "focused", strcasecmp(players[i].shortname, focused) == 0);
             if (g_format) {
                 char *line = format_render(g_format, item);
                 if (line) {
@@ -927,11 +848,6 @@ static int mpris_oneshot_run(const MprisSelection *sel, MprisCmd cmd, const char
     } else {
         for (int i = 0; i < n; i++)
             run_action(bus, targets[i], cmd, arg);
-        if (n == 1) {
-            char pname[64];
-            mpris_short_name(targets[0], pname, sizeof(pname));
-            mpris_state_write(pname);
-        }
     }
 
     sd_bus_unref(bus);
@@ -1099,10 +1015,4 @@ int mpris_oneshot_shuffle(const MprisSelection *sel, const char *mode) {
 }
 int mpris_oneshot_open(const MprisSelection *sel, const char *uri) {
     return mpris_oneshot_run(sel, MPRIS_CMD_OPEN, uri);
-}
-int mpris_oneshot_cycle_next(void) {
-    return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_NEXT, NULL);
-}
-int mpris_oneshot_cycle_prev(void) {
-    return mpris_oneshot_run(NULL, MPRIS_CMD_CYCLE_PREV, NULL);
 }
