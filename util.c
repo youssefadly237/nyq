@@ -60,8 +60,7 @@ float perceptual_to_linear(float perceptual) {
     return perceptual * perceptual * perceptual;
 }
 
-float volume_parse_level(const char *s)
-{
+float volume_parse_level(const char *s) {
     if (!s || !s[0])
         return -1;
     char *end = NULL;

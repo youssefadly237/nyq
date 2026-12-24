@@ -354,8 +354,7 @@ void sock_client_listen(int fd, const char *type_filter, const char *player_filt
     }
 }
 
-static int read_line(int fd, char *buf, size_t cap)
-{
+static int read_line(int fd, char *buf, size_t cap) {
     size_t n = 0;
     while (n + 1 < cap) {
         char c;
@@ -369,8 +368,7 @@ static int read_line(int fd, char *buf, size_t cap)
     return (int)n;
 }
 
-static int connect_timeout(void)
-{
+static int connect_timeout(void) {
     int fd = sock_client_connect();
     if (fd < 0)
         return -1;
@@ -379,8 +377,7 @@ static int connect_timeout(void)
     return fd;
 }
 
-int sock_daemon_request(const char *request, char *reply, size_t len)
-{
+int sock_daemon_request(const char *request, char *reply, size_t len) {
     reply[0] = '\0';
     int fd = connect_timeout();
     if (fd < 0)
@@ -407,8 +404,7 @@ int sock_daemon_request(const char *request, char *reply, size_t len)
     return rc;
 }
 
-int sock_query_focused_app(char *buf, size_t len)
-{
+int sock_query_focused_app(char *buf, size_t len) {
     buf[0] = '\0';
     int fd = connect_timeout();
     if (fd < 0)

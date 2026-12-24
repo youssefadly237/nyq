@@ -91,6 +91,5 @@ int mpris_resolve_pid(sd_bus *bus, MprisPlayer *p);
  * one-shot player list. */
 void mpris_player_add_json(cJSON *root, const MprisPlayer *p);
 
-
 /* "org.mpris.MediaPlayer2.brave.instance84347" -> "brave" */
 void mpris_short_name(const char *busname, char *buf, size_t len);

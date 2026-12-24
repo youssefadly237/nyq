@@ -1290,8 +1290,7 @@ static DaemonSink *stream_sink(PwDaemon *d, uint32_t stream_node) {
     return NULL;
 }
 
-static bool daemon_stream_has_player(const char *name)
-{
+static bool daemon_stream_has_player(const char *name) {
     if (!g_bus)
         return false;
     pthread_mutex_lock(&g_bus_lock);
@@ -1307,8 +1306,7 @@ static bool daemon_stream_has_player(const char *name)
 
 /* Alive stream indices sorted by name; player-backed only when any exist.
  * Caller holds the pw loop lock. */
-static int daemon_focus_candidates(PwDaemon *d, int *idx, int max)
-{
+static int daemon_focus_candidates(PwDaemon *d, int *idx, int max) {
     bool backed[MAX_STREAMS] = {0};
     bool any_player = false;
     int n = 0;
@@ -1336,8 +1334,7 @@ static int daemon_focus_candidates(PwDaemon *d, int *idx, int max)
     return n;
 }
 
-static void daemon_advance_focus(PwDaemon *d, int dir, int exclude_idx)
-{
+static void daemon_advance_focus(PwDaemon *d, int dir, int exclude_idx) {
     int cand[MAX_STREAMS];
     int nc = daemon_focus_candidates(d, cand, MAX_STREAMS);
     int cur = -1;
@@ -1353,8 +1350,7 @@ static void daemon_advance_focus(PwDaemon *d, int dir, int exclude_idx)
     d->focused_stream_id = next == exclude_idx ? 0 : d->streams[next].base.id;
 }
 
-static char *daemon_focus_error(const char *msg)
-{
+static char *daemon_focus_error(const char *msg) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "error");
     cJSON_AddBoolToObject(root, "reply", true);
@@ -1366,8 +1362,7 @@ static char *daemon_focus_error(const char *msg)
 
 /* Handle cycle-next/cycle-prev (dir != 0) or focus by name (dir == 0).
  * Caller holds no locks. Returns a malloc'd reply line. */
-static char *daemon_focus_request(PwDaemon *d, int dir, const char *name)
-{
+static char *daemon_focus_request(PwDaemon *d, int dir, const char *name) {
     char target_name[256] = {0};
     bool found = false;
 
@@ -1427,8 +1422,7 @@ static char *daemon_focus_request(PwDaemon *d, int dir, const char *name)
     return line;
 }
 
-static DaemonSink *daemon_default_sink(PwDaemon *d)
-{
+static DaemonSink *daemon_default_sink(PwDaemon *d) {
     for (int i = 0; i < d->n_sinks; i++)
         if (d->sinks[i].base.id != 0 && strcmp(d->sinks[i].name, d->default_name) == 0)
             return &d->sinks[i];
@@ -1437,16 +1431,14 @@ static DaemonSink *daemon_default_sink(PwDaemon *d)
 
 /* The focused stream: explicit focus, else the bus player's stream,
  * else the first player-backed stream, else the first stream. */
-static int daemon_focused_stream_index(PwDaemon *d, const char *bus_focused_name)
-{
+static int daemon_focused_stream_index(PwDaemon *d, const char *bus_focused_name) {
     if (d->focused_stream_id)
         for (int i = 0; i < d->n_streams; i++)
             if (d->streams[i].base.id == d->focused_stream_id)
                 return i;
     if (bus_focused_name && bus_focused_name[0])
         for (int i = 0; i < d->n_streams; i++)
-            if (d->streams[i].base.id != 0 &&
-                strcasecmp(d->streams[i].name, bus_focused_name) == 0)
+            if (d->streams[i].base.id != 0 && strcasecmp(d->streams[i].name, bus_focused_name) == 0)
                 return i;
     for (int i = 0; i < d->n_streams; i++)
         if (d->streams[i].base.id != 0 && daemon_stream_has_player(d->streams[i].name))
@@ -1457,8 +1449,7 @@ static int daemon_focused_stream_index(PwDaemon *d, const char *bus_focused_name
     return -1;
 }
 
-static DaemonStream *daemon_resolve_stream(PwDaemon *d, const char *name)
-{
+static DaemonStream *daemon_resolve_stream(PwDaemon *d, const char *name) {
     if (!name || strcmp(name, "-") == 0) {
         char focused[64] = {0};
         if (g_bus) {
@@ -1485,8 +1476,7 @@ static DaemonStream *daemon_resolve_stream(PwDaemon *d, const char *name)
     return found;
 }
 
-static void daemon_set_node_volume(struct pw_node *node, uint32_t n_ch, float linear)
-{
+static void daemon_set_node_volume(struct pw_node *node, uint32_t n_ch, float linear) {
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     struct spa_pod *param;
@@ -1500,27 +1490,24 @@ static void daemon_set_node_volume(struct pw_node *node, uint32_t n_ch, float li
             return;
         for (uint32_t i = 0; i < n_ch; i++)
             vols[i] = linear;
-        param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
-                                           SPA_PROP_channelVolumes,
-                                           SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
+        param = spa_pod_builder_add_object(
+            &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
+            SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
         free(vols);
     }
     pw_node_set_param(node, SPA_PARAM_Props, 0, param);
 }
 
-static void daemon_set_node_mute(struct pw_node *node, bool mute)
-{
+static void daemon_set_node_mute(struct pw_node *node, bool mute) {
     uint8_t buf[256];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod *param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props,
-                                                       SPA_PARAM_Props, SPA_PROP_mute,
-                                                       SPA_POD_Bool(mute));
+    struct spa_pod *param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                                                       SPA_PROP_mute, SPA_POD_Bool(mute));
     pw_node_set_param(node, SPA_PARAM_Props, 0, param);
 }
 
 static void daemon_set_sink_route(DaemonSink *sink, const float *vols, uint32_t n_ch, bool mute,
-                                  bool set_vol, bool set_mute)
-{
+                                  bool set_vol, bool set_mute) {
     char buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     struct spa_pod_frame f[2];
@@ -1545,8 +1532,7 @@ static void daemon_set_sink_route(DaemonSink *sink, const float *vols, uint32_t 
     pw_device_set_param(sink->device, SPA_PARAM_Route, 0, param);
 }
 
-static char *daemon_apply_sink(PwDaemon *d, char *save)
-{
+static char *daemon_apply_sink(PwDaemon *d, char *save) {
     const char *sub = strtok_r(NULL, " \t\r\n", &save);
     if (!sub)
         return daemon_focus_error("sink command needs a verb");
@@ -1569,8 +1555,7 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
                 cJSON_AddStringToObject(item, "nick", sk->nick);
             cJSON_AddNumberToObject(item, "level", (double)sk->base.level);
             cJSON_AddBoolToObject(item, "muted", sk->base.muted);
-            cJSON_AddStringToObject(item, "icon",
-                                    volume_icon(sk->base.level, sk->base.muted));
+            cJSON_AddStringToObject(item, "icon", volume_icon(sk->base.level, sk->base.muted));
             cJSON_AddBoolToObject(item, "default", sk == def);
             cJSON_AddItemToArray(arr, item);
         }
@@ -1589,8 +1574,7 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
             alive[na++] = i;
         }
         if (na == 0 || !d->metadata) {
-            reply = daemon_focus_error(!d->metadata ? "no default metadata"
-                                                    : "no sinks available");
+            reply = daemon_focus_error(!d->metadata ? "no default metadata" : "no sinks available");
         } else {
             int pick = cur < 0 ? (dir > 0 ? 0 : na - 1) : (cur + dir + na) % na;
             const char *new_name = d->sinks[alive[pick]].name;
@@ -1601,9 +1585,8 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
             if (value) {
                 pw_metadata_set_property(d->metadata, PW_ID_CORE, "default.audio.sink",
                                          "Spa:String:JSON", value);
-                pw_metadata_set_property(d->metadata, PW_ID_CORE,
-                                         "default.configured.audio.sink", "Spa:String:JSON",
-                                         value);
+                pw_metadata_set_property(d->metadata, PW_ID_CORE, "default.configured.audio.sink",
+                                         "Spa:String:JSON", value);
                 cJSON_free(value);
             }
             cJSON *root = cJSON_CreateObject();
@@ -1632,8 +1615,8 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
                 }
             }
             if (!new_name || !d->metadata) {
-                reply = daemon_focus_error(!d->metadata ? "no default metadata"
-                                                        : "no matching sink");
+                reply =
+                    daemon_focus_error(!d->metadata ? "no default metadata" : "no matching sink");
             } else {
                 cJSON *meta = cJSON_CreateObject();
                 cJSON_AddStringToObject(meta, "name", new_name);
@@ -1712,8 +1695,7 @@ static char *daemon_apply_sink(PwDaemon *d, char *save)
     return reply;
 }
 
-static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
-{
+static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
     const char *name = strtok_r(NULL, " \t\r\n", &save);
     const char *arg = strtok_r(NULL, " \t\r\n", &save);
 
@@ -1721,9 +1703,8 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
     DaemonStream *st = daemon_resolve_stream(d, name);
     if (!st) {
         pw_thread_loop_unlock(d->loop);
-        return daemon_focus_error(name && strcmp(name, "-") != 0
-                                      ? "no app stream matching name"
-                                      : "no focused app");
+        return daemon_focus_error(name && strcmp(name, "-") != 0 ? "no app stream matching name"
+                                                                 : "no focused app");
     }
 
     cJSON *root = cJSON_CreateObject();
@@ -1747,8 +1728,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
         cJSON_AddStringToObject(root, "name", st->name);
         cJSON_AddNumberToObject(root, "level", (double)st->base.level);
         cJSON_AddBoolToObject(root, "muted", st->base.muted);
-        cJSON_AddStringToObject(root, "icon",
-                                volume_icon(st->base.level, st->base.muted));
+        cJSON_AddStringToObject(root, "icon", volume_icon(st->base.level, st->base.muted));
     } else if (strcmp(op, "app-mute") == 0) {
         bool new_mute = !st->base.muted;
         if (arg && (strcmp(arg, "on") == 0 || strcmp(arg, "1") == 0))
@@ -1762,8 +1742,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
         cJSON_AddStringToObject(root, "name", st->name);
         cJSON_AddNumberToObject(root, "level", (double)st->base.level);
         cJSON_AddBoolToObject(root, "muted", st->base.muted);
-        cJSON_AddStringToObject(root, "icon",
-                                volume_icon(st->base.level, st->base.muted));
+        cJSON_AddStringToObject(root, "icon", volume_icon(st->base.level, st->base.muted));
     } else {
         int dir = 0;
         if (arg && strcmp(arg, "--next") == 0)
@@ -1783,8 +1762,8 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
                     cur = i;
             }
             for (int step = 1; step <= d->n_sinks; step++) {
-                int cand = cur < 0 ? (dir > 0 ? 0 : d->n_sinks - 1)
-                                   : (cur + dir * step) % d->n_sinks;
+                int cand =
+                    cur < 0 ? (dir > 0 ? 0 : d->n_sinks - 1) : (cur + dir * step) % d->n_sinks;
                 if (cand < 0)
                     cand += d->n_sinks;
                 if (d->sinks[cand].base.id != 0) {
@@ -1814,8 +1793,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
         if (!sk || !d->metadata) {
             cJSON_Delete(root);
             pw_thread_loop_unlock(d->loop);
-            return daemon_focus_error(!d->metadata ? "no default metadata"
-                                                   : "no matching sink");
+            return daemon_focus_error(!d->metadata ? "no default metadata" : "no matching sink");
         }
         char value[16];
         snprintf(value, sizeof(value), "%u", sk->base.id);
@@ -1831,8 +1809,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save)
     return reply;
 }
 
-static char *daemon_apply_request(PwDaemon *d, char *line)
-{
+static char *daemon_apply_request(PwDaemon *d, char *line) {
     char *save = NULL;
     char *op = strtok_r(line, " \t\r\n", &save);
 
@@ -1924,8 +1901,7 @@ static cJSON *build_snapshot(const char *changed) {
             MprisPlayer *p = &g_bus->players[i];
             cJSON *item = cJSON_CreateObject();
             mpris_player_add_json(item, p);
-            cJSON_AddBoolToObject(item, "focused",
-                                  strcmp(p->shortname, eff_name) == 0);
+            cJSON_AddBoolToObject(item, "focused", strcmp(p->shortname, eff_name) == 0);
             cJSON_AddItemToArray(players, item);
         }
         cJSON_AddStringToObject(root, "focused-player", eff_name);
@@ -2387,8 +2363,7 @@ int daemon_run(void) {
                                     free(line);
                                 }
                                 if (has_snapshot_client(clients, n_clients)) {
-                                    cJSON *root =
-                                        build_snapshot(kind_name(KIND_STREAM_SWITCH));
+                                    cJSON *root = build_snapshot(kind_name(KIND_STREAM_SWITCH));
                                     char *sline = json_line(root);
                                     cJSON_Delete(root);
                                     if (sline) {

@@ -57,8 +57,7 @@ static void sleep_ms(long ms) {
 
 /* Returns 0 on success (reply printed), 1 on daemon error reply,
  * -1 when the daemon is unreachable (caller falls back). */
-static int try_daemon(const char *request)
-{
+static int try_daemon(const char *request) {
     char reply[8192];
     if (sock_daemon_request(request, reply, sizeof(reply)) < 0)
         return -1;
@@ -70,8 +69,7 @@ static int try_daemon(const char *request)
     return 0;
 }
 
-static int cmd_daemon_request(const char *request)
-{
+static int cmd_daemon_request(const char *request) {
     int r = try_daemon(request);
     if (r < 0) {
         fprintf(stderr, "nyq: daemon not running\n");
@@ -268,9 +266,9 @@ static int cmd_app(int argc, char *argv[]) {
     }
 
     {
-        const char *op = strcmp(verb, "volume") == 0    ? "app-volume"
-                         : strcmp(verb, "mute") == 0    ? "app-mute"
-                                                        : "app-move";
+        const char *op = strcmp(verb, "volume") == 0 ? "app-volume"
+                         : strcmp(verb, "mute") == 0 ? "app-mute"
+                                                     : "app-move";
         const char *arg = value;
         if (strcmp(verb, "mute") == 0) {
             if (value && (strcmp(value, "on") == 0 || strcmp(value, "1") == 0))
@@ -281,8 +279,7 @@ static int cmd_app(int argc, char *argv[]) {
                 arg = "toggle";
         }
         char request[512];
-        snprintf(request, sizeof(request), "%s %s %s\n", op, name ? name : "-",
-                 arg ? arg : "");
+        snprintf(request, sizeof(request), "%s %s %s\n", op, name ? name : "-", arg ? arg : "");
         int r = try_daemon(request);
         if (r >= 0)
             return r;

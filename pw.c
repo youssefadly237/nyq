@@ -609,8 +609,7 @@ static void start_params(PwState *s) {
 
 /* Sink cycling */
 
-static void sink_apply_default(PwState *s, const char *new_name)
-{
+static void sink_apply_default(PwState *s, const char *new_name) {
     cJSON *meta = cJSON_CreateObject();
     cJSON_AddStringToObject(meta, "name", new_name);
     char *value = cJSON_PrintUnformatted(meta);
@@ -649,8 +648,7 @@ static void do_sink_cycle(PwState *s, int dir) {
     sink_apply_default(s, s->sinks[next].name);
 }
 
-static void do_sink_set_default(PwState *s)
-{
+static void do_sink_set_default(PwState *s) {
     int best = 0;
     const char *pick = NULL;
     for (int i = 0; i < s->n_sinks; i++) {
@@ -1065,7 +1063,7 @@ static int pw_run(PwCmd cmd, const AppArgs *app) {
     s.cmd = cmd;
     s.card_device = -1;
     s.route_index = -1;
-    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE || cmd == PW_CMD_APP_MOVE ;
+    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE || cmd == PW_CMD_APP_MOVE;
     s.app_mute = -1;
 
     if (app) {
@@ -1082,8 +1080,7 @@ static int pw_run(PwCmd cmd, const AppArgs *app) {
 
     if (cmd == PW_CMD_APP_MOVE)
         s.emit_done = emit_move;
-    else if (cmd == PW_CMD_SINK_NEXT || cmd == PW_CMD_SINK_PREV ||
-             cmd == PW_CMD_SINK_SET_DEFAULT)
+    else if (cmd == PW_CMD_SINK_NEXT || cmd == PW_CMD_SINK_PREV || cmd == PW_CMD_SINK_SET_DEFAULT)
         s.emit_done = emit_sink_switch;
 
     pw_init(NULL, NULL);
