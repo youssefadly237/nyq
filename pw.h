@@ -25,12 +25,6 @@ int pw_oneshot_sink_prev(void);
 int pw_app_volume(const char *name, bool has_value, bool relative, double value);
 int pw_app_mute(const char *name, int mode);
 int pw_app_move(const char *name, int direction, const char *sink);
-/* Cycle the focused stream (+1/-1) and store it for later app commands. */
-int pw_app_cycle(int direction);
-
-/* Name of the stream chosen by app cycle, or -1. */
-int pw_focused_stream(char *buf, size_t len);
-
 /* Link routing table shared by the daemon and the one-shot commands. */
 #define PW_MAX_LINKS 64
 

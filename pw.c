@@ -158,7 +158,6 @@ typedef enum {
     PW_CMD_APP_VOLUME,
     PW_CMD_APP_MUTE,
     PW_CMD_APP_MOVE,
-    PW_CMD_APP_CYCLE,
 } PwCmd;
 
 typedef struct {
@@ -198,9 +197,10 @@ typedef struct {
     bool app_mode;
     void (*emit_done)(void *self);
 
-    uint32_t target_id;     /* bound node (sink or app) */
-    char target_name[256];  /* app command: matched stream name */
-    char default_sink[256]; /* metadata default.audio.sink */
+    uint32_t target_id;        /* bound node (sink or app) */
+    char target_name[256];     /* app command: matched stream name */
+    char default_sink[256];    /* metadata default.audio.sink */
+    char configured_sink[256]; /* metadata default.configured.audio.sink */
 
     /* per-sink volume/mute collected for status list */
     float sink_levels[MAX_SINKS];
@@ -233,7 +233,6 @@ static void finish(PwState *s);
 static void finish_app(PwState *s);
 static void select_app_target(PwState *s);
 static void do_app_move(PwState *s);
-static void do_app_cycle(PwState *s);
 static void app_name_normalize(const struct spa_dict *props, char *buf, size_t len);
 static void emit_app(const char *name, float level, bool muted);
 
@@ -250,10 +249,6 @@ static void on_core_done(void *data, uint32_t id, int seq) {
             do_app_move(s);
             break;
         }
-        if (s->cmd == PW_CMD_APP_CYCLE) {
-            do_app_cycle(s);
-            break;
-        }
         if (s->app_mode) {
             /* app commands need no metadata */
             select_app_target(s);
@@ -267,7 +262,9 @@ static void on_core_done(void *data, uint32_t id, int seq) {
         }
         break;
     case PHASE_WAIT_METADATA:
-        if (s->cmd == PW_CMD_STATUS) {
+        if (s->cmd == PW_CMD_APP_MOVE) {
+            do_app_move(s);
+        } else if (s->cmd == PW_CMD_STATUS) {
             s->current_sink_idx = 0;
             start_next_sink(s);
         } else {
@@ -342,9 +339,10 @@ static int on_metadata_property(void *data, uint32_t subject, const char *key, c
     (void)type;
     if (subject != PW_ID_CORE || !key || !value)
         return 0;
-    if (strcmp(key, "default.audio.sink") != 0)
-        return 0;
-    parse_name_json(value, s->default_sink, sizeof(s->default_sink));
+    if (strcmp(key, "default.audio.sink") == 0)
+        parse_name_json(value, s->default_sink, sizeof(s->default_sink));
+    else if (strcmp(key, "default.configured.audio.sink") == 0)
+        parse_name_json(value, s->configured_sink, sizeof(s->configured_sink));
     return 0;
 }
 
@@ -510,6 +508,18 @@ static const struct pw_registry_events registry_events = {
 
 /* Phase transitions */
 
+/* The sink the session uses: the live default, else the configured one,
+ * else the only sink. Never guesses among several. */
+static const char *effective_sink(const PwState *s) {
+    if (s->default_sink[0])
+        return s->default_sink;
+    if (s->configured_sink[0])
+        return s->configured_sink;
+    if (s->n_sinks == 1)
+        return s->sinks[0].name;
+    return NULL;
+}
+
 static void start_bind(PwState *s) {
     if (s->app_mode) {
         s->node =
@@ -538,19 +548,17 @@ static void start_bind(PwState *s) {
         return;
     }
 
+    const char *wanted = effective_sink(s);
     s->target_id = 0;
-    for (int i = 0; i < s->n_sinks; i++) {
-        if (strcmp(s->sinks[i].name, s->default_sink) == 0) {
+    for (int i = 0; wanted && i < s->n_sinks; i++) {
+        if (strcmp(s->sinks[i].name, wanted) == 0) {
             s->target_id = s->sinks[i].id;
             break;
         }
     }
-    /* fallback: first sink */
-    if (s->target_id == 0 && s->n_sinks > 0)
-        s->target_id = s->sinks[0].id;
 
     if (s->target_id == 0) {
-        fprintf(stderr, "nyq: no audio sink found\n");
+        fprintf(stderr, "nyq: no default sink (set one with wpctl set-default)\n");
         s->error = -1;
         pw_main_loop_quit(s->loop);
         return;
@@ -600,6 +608,7 @@ static void start_params(PwState *s) {
 /* Sink cycling */
 
 static void do_sink_cycle(PwState *s, int dir) {
+    const char *wanted = effective_sink(s);
     if (s->n_sinks == 0) {
         fprintf(stderr, "nyq: no sinks available\n");
         s->error = -1;
@@ -607,15 +616,15 @@ static void do_sink_cycle(PwState *s, int dir) {
         return;
     }
 
-    int cur = 0;
-    for (int i = 0; i < s->n_sinks; i++) {
-        if (strcmp(s->sinks[i].name, s->default_sink) == 0) {
+    int cur = -1;
+    for (int i = 0; wanted && i < s->n_sinks; i++) {
+        if (strcmp(s->sinks[i].name, wanted) == 0) {
             cur = i;
             break;
         }
     }
 
-    int next = (cur + dir + s->n_sinks) % s->n_sinks;
+    int next = cur < 0 ? (dir > 0 ? 0 : s->n_sinks - 1) : (cur + dir + s->n_sinks) % s->n_sinks;
     const char *new_name = s->sinks[next].name;
 
     cJSON *meta = cJSON_CreateObject();
@@ -668,6 +677,7 @@ static void set_via_route(PwState *s, const float *vols, uint32_t n_ch, bool mut
 /* Iterate through sinks collecting volume/mute for status */
 
 static void start_next_sink(PwState *s) {
+    const char *wanted = effective_sink(s);
     if (s->current_sink_idx >= s->n_sinks) {
         cJSON *arr = cJSON_CreateArray();
         for (int i = 0; i < s->n_sinks; i++) {
@@ -678,7 +688,7 @@ static void start_next_sink(PwState *s) {
             cJSON_AddNumberToObject(item, "level", (double)s->sink_levels[i]);
             cJSON_AddBoolToObject(item, "muted", s->sink_muted[i]);
             cJSON_AddStringToObject(item, "icon", volume_icon(s->sink_levels[i], s->sink_muted[i]));
-            cJSON_AddBoolToObject(item, "default", strcmp(s->sinks[i].name, s->default_sink) == 0);
+            cJSON_AddBoolToObject(item, "default", wanted && strcmp(s->sinks[i].name, wanted) == 0);
             cJSON_AddItemToArray(arr, item);
         }
         emit_sink_list(STDOUT_FILENO, arr);
@@ -853,44 +863,6 @@ static void select_app_target(PwState *s) {
     s_copy(s->target_name, sizeof(s->target_name), s->streams[i].name);
 }
 
-/* Focused stream chosen by `app cycle-*` */
-static const char *stream_focus_path(void) {
-    static char path[256];
-    static int state;
-    if (state == 0)
-        state = runtime_file_path(path, sizeof(path), "nyq.stream") == 0 ? 1 : -1;
-    return state > 0 ? path : NULL;
-}
-
-int pw_focused_stream(char *buf, size_t len) {
-    buf[0] = '\0';
-    const char *path = stream_focus_path();
-    if (!path)
-        return -1;
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return -1;
-    if (fgets(buf, (int)len, f)) {
-        size_t l = strlen(buf);
-        if (l > 0 && buf[l - 1] == '\n')
-            buf[l - 1] = '\0';
-    }
-    fclose(f);
-    return buf[0] ? 0 : -1;
-}
-
-static int stream_focus_write(const char *name) {
-    const char *path = stream_focus_path();
-    if (!path)
-        return -1;
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return -1;
-    fprintf(f, "%s\n", name ? name : "");
-    fclose(f);
-    return 0;
-}
-
 static void emit_move(void *self) {
     PwState *s = self;
 
@@ -911,45 +883,6 @@ static void emit_sink_switch(void *self) {
     cJSON_AddStringToObject(root, "name", s->move_sink_label);
     emit_json(STDOUT_FILENO, root);
     cJSON_Delete(root);
-}
-
-static void do_app_cycle(PwState *s) {
-    if (s->n_streams == 0) {
-        fprintf(stderr, "nyq: no app streams\n");
-        s->error = -1;
-        pw_main_loop_quit(s->loop);
-        return;
-    }
-
-    char cur[256] = {0};
-    pw_focused_stream(cur, sizeof(cur));
-    int idx = -1;
-    for (int i = 0; i < s->n_streams; i++) {
-        if (strcmp(s->streams[i].node_name, cur) == 0) {
-            idx = i;
-            break;
-        }
-    }
-
-    int dir = s->direction >= 0 ? 1 : -1;
-    int next =
-        idx < 0 ? (dir > 0 ? 0 : s->n_streams - 1) : (idx + dir + s->n_streams) % s->n_streams;
-    if (stream_focus_write(s->streams[next].node_name) < 0) {
-        fprintf(stderr, "nyq: cannot store the focused stream\n");
-        s->error = -1;
-        pw_main_loop_quit(s->loop);
-        return;
-    }
-
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "stream");
-    cJSON_AddStringToObject(root, "name", s->streams[next].name);
-    cJSON_AddStringToObject(root, "event", "focused");
-    emit_json(STDOUT_FILENO, root);
-    cJSON_Delete(root);
-
-    s->phase = PHASE_DONE;
-    pw_main_loop_quit(s->loop);
 }
 
 static void do_app_move(PwState *s) {
@@ -973,6 +906,17 @@ static void do_app_move(PwState *s) {
         sink_label = s->sinks[pick].nick[0] ? s->sinks[pick].nick : s->sinks[pick].name;
         sink_best = 3;
     } else {
+        if (strcmp(s->move_sink, "default") == 0) {
+            const char *def = effective_sink(s);
+            if (!def && s->phase != PHASE_WAIT_METADATA) {
+                /* metadata snapshot has not landed yet; retry after it */
+                s->phase = PHASE_WAIT_METADATA;
+                s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
+                return;
+            }
+            if (def)
+                s_copy(s->move_sink, sizeof(s->move_sink), def);
+        }
         for (int i = 0; i < s->n_sinks; i++) {
             int r1 = name_match_rank(s->sinks[i].name, s->move_sink);
             int r2 = name_match_rank(s->sinks[i].nick, s->move_sink);
@@ -1081,8 +1025,7 @@ static int pw_run(PwCmd cmd, const AppArgs *app) {
     s.cmd = cmd;
     s.card_device = -1;
     s.route_index = -1;
-    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE || cmd == PW_CMD_APP_MOVE ||
-                 cmd == PW_CMD_APP_CYCLE;
+    s.app_mode = cmd == PW_CMD_APP_VOLUME || cmd == PW_CMD_APP_MUTE || cmd == PW_CMD_APP_MOVE ;
     s.app_mute = -1;
 
     if (app) {
@@ -1190,8 +1133,4 @@ int pw_app_mute(const char *name, int mode) {
 int pw_app_move(const char *name, int direction, const char *sink) {
     AppArgs app = {.name = name, .direction = direction, .sink = sink};
     return pw_run(PW_CMD_APP_MOVE, &app);
-}
-int pw_app_cycle(int direction) {
-    AppArgs app = {.direction = direction};
-    return pw_run(PW_CMD_APP_CYCLE, &app);
 }
