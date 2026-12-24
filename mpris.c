@@ -1,5 +1,4 @@
 #include "mpris.h"
-#include "pw.h"
 #include "sock.h"
 #include "util.h"
 #include "format.h"
