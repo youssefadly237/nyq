@@ -10,6 +10,21 @@
 
 #include <cJSON.h>
 
+/* write() has warn_unused_result, (void) cast does not suppress it on gcc.
+ * This wrapper silences it for best-effort fire-and-forget writes. */
+static void write_all(int fd, const char *buf, int n) {
+    while (n > 0) {
+        ssize_t w = write(fd, buf, (size_t)n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        buf += w;
+        n -= (int)w;
+    }
+}
+
 int runtime_file_path(char *buf, size_t len, const char *name) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (!runtime)
@@ -125,4 +140,54 @@ char *json_line(cJSON *root) {
     }
     cJSON_free(str);
     return line;
+}
+
+void emit_json(int fd, cJSON *root) {
+    char *line = json_line(root);
+    if (!line)
+        return;
+
+    write_all(fd, line, strlen(line));
+    free(line);
+}
+
+void emit_sink(int fd, float level, bool muted) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "sink");
+    cJSON_AddNumberToObject(root, "level", (double)level);
+    cJSON_AddBoolToObject(root, "muted", muted);
+    cJSON_AddStringToObject(root, "icon", volume_icon(level, muted));
+
+    emit_json(fd, root);
+    cJSON_Delete(root);
+}
+
+void emit_sink_list(int fd, cJSON *sinks) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "sink-list");
+    cJSON_AddItemToObject(root, "sinks", sinks);
+    emit_json(fd, root);
+    cJSON_Delete(root);
+}
+
+void emit_player(int fd, const char *name, const char *title, const char *artist,
+                 const char *status, double volume) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "player");
+    cJSON_AddStringToObject(root, "name", name ? name : "");
+    cJSON_AddStringToObject(root, "title", title ? title : "");
+    cJSON_AddStringToObject(root, "artist", artist ? artist : "");
+    cJSON_AddStringToObject(root, "status", status ? status : "Stopped");
+    cJSON_AddNumberToObject(root, "volume", volume);
+
+    emit_json(fd, root);
+    cJSON_Delete(root);
+}
+
+void emit_player_list(int fd, cJSON *players) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "player-list");
+    cJSON_AddItemToObject(root, "players", players);
+    emit_json(fd, root);
+    cJSON_Delete(root);
 }

@@ -56,7 +56,8 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-/* Returns the command exit code, or -1 when the daemon is unreachable. */
+/* Returns 0 on success (reply printed), 1 on daemon error reply,
+ * -1 when the daemon is unreachable (caller falls back). */
 static int try_daemon(const char *request) {
     char reply[8192];
     int sr = sock_daemon_request(request, reply, sizeof(reply));
@@ -161,9 +162,33 @@ static int cmd_sink(int argc, char *argv[]) {
             return r;
     }
 
-    fprintf(stderr, "nyq: daemon not running\n");
+    if (strcmp(verb, "status") == 0)
+        return pw_oneshot_status();
+    if (strcmp(verb, "vol-up") == 0)
+        return pw_oneshot_vol_up();
+    if (strcmp(verb, "vol-down") == 0)
+        return pw_oneshot_vol_down();
+    if (strcmp(verb, "mute") == 0)
+        return pw_oneshot_mute();
+    if (strcmp(verb, "next") == 0)
+        return pw_oneshot_sink_next();
+    if (strcmp(verb, "prev") == 0)
+        return pw_oneshot_sink_prev();
+    if (strcmp(verb, "set-default") == 0)
+        return pw_oneshot_sink_set_default(argv[3]);
+    if (strcmp(verb, "vol-set") == 0) {
+        float level = volume_parse_level(argv[3]);
+        if (level < 0) {
+            fprintf(stderr, "nyq: invalid level '%s'\n", argv[3]);
+            return 1;
+        }
+        return pw_oneshot_vol_set(level);
+    }
+
+    fprintf(stderr, "nyq: unknown sink command: %s\n", verb);
     return 1;
 }
+
 /* True when s parses fully as a number ("0.5", "+0.05", "-0.05"). */
 static bool is_number(const char *s) {
     char *end = NULL;
@@ -230,8 +255,12 @@ static int cmd_app(int argc, char *argv[]) {
                 fprintf(stderr, "nyq: app move needs a sink\n");
                 return 1;
             }
-            name = pos[0];
-            value = pos[1];
+            if (npos == 2) {
+                name = pos[0];
+                value = pos[1];
+            } else {
+                value = pos[0];
+            }
         } else {
             name = pos[0];
         }
@@ -258,9 +287,35 @@ static int cmd_app(int argc, char *argv[]) {
         int r = try_daemon(request);
         if (r >= 0)
             return r;
-        fprintf(stderr, "nyq: daemon not running%s\n", name ? "" : " (needed for the focused app)");
-        return 1;
+        if (!name) {
+            fprintf(stderr, "nyq: daemon not running (needed for the focused app)\n");
+            return 1;
+        }
     }
+
+    if (strcmp(verb, "volume") == 0) {
+        bool has_value = value != NULL;
+        bool relative = has_value && (value[0] == '+' || value[0] == '-');
+        return pw_app_volume(name, has_value, relative, has_value ? strtod(value, NULL) : 0);
+    }
+    if (strcmp(verb, "move") == 0) {
+        if (strcmp(value, "--next") == 0)
+            return pw_app_move(name, +1, NULL);
+        if (strcmp(value, "--prev") == 0)
+            return pw_app_move(name, -1, NULL);
+        if (strcmp(value, "--default") == 0)
+            return pw_app_move(name, 2, NULL);
+        return pw_app_move(name, 0, value);
+    }
+
+    int mode = -1;
+    if (value) {
+        if (strcmp(value, "on") == 0 || strcmp(value, "1") == 0)
+            mode = 1;
+        else if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0)
+            mode = 0;
+    }
+    return pw_app_mute(name, mode);
 }
 
 static void print_formatted(const char *format, cJSON *ctx) {
@@ -271,11 +326,22 @@ static void print_formatted(const char *format, cJSON *ctx) {
     }
 }
 
+static bool request_append(char *request, size_t cap, size_t *off, const char *tok) {
+    int w = snprintf(request + *off, cap - *off, " %s", tok);
+    if (w < 0 || (size_t)w >= cap - *off)
+        return false;
+    *off += (size_t)w;
+    return true;
+}
+
 static int cmd_player(int argc, char *argv[]) {
+    MprisSelection sel = {0};
     const char *format = NULL;
+    char *rest[32];
+    int nrest = 0;
     char request[1024];
     size_t off = snprintf(request, sizeof(request), "player");
-    bool any = false;
+    bool too_long = false;
 
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
@@ -288,15 +354,38 @@ static int cmd_player(int argc, char *argv[]) {
                 format = argv[++i];
             continue;
         }
-        any = true;
-        int w = snprintf(request + off, sizeof(request) - off, " %s", a);
-        if (w < 0 || (size_t)w >= sizeof(request) - off) {
-            fprintf(stderr, "nyq: player command too long\n");
-            return 1;
+        if (strcmp(a, "--player") == 0 && i + 1 < argc) {
+            sel.player = argv[i + 1];
+            if (!request_append(request, sizeof(request), &off, a) ||
+                !request_append(request, sizeof(request), &off, sel.player))
+                too_long = true;
+            i++;
+            continue;
         }
-        off += (size_t)w;
+        if (strcmp(a, "--ignore-player") == 0 && i + 1 < argc) {
+            sel.ignore = argv[i + 1];
+            if (!request_append(request, sizeof(request), &off, a) ||
+                !request_append(request, sizeof(request), &off, sel.ignore))
+                too_long = true;
+            i++;
+            continue;
+        }
+        if (strcmp(a, "--all-players") == 0)
+            sel.all = true;
+        else if (strncmp(a, "--player=", 9) == 0)
+            sel.player = a + 9;
+        else if (strncmp(a, "--ignore-player=", 16) == 0)
+            sel.ignore = a + 16;
+        else if (nrest < 32)
+            rest[nrest++] = argv[i];
+        if (!request_append(request, sizeof(request), &off, a))
+            too_long = true;
     }
-    if (!any) {
+    if (too_long) {
+        fprintf(stderr, "nyq: player command too long\n");
+        return 1;
+    }
+    if (nrest == 0) {
         usage();
         return 1;
     }
@@ -304,12 +393,53 @@ static int cmd_player(int argc, char *argv[]) {
 
     char reply[8192];
     int sr = sock_daemon_request(request, reply, sizeof(reply));
-    if (sr == -1) {
-        fprintf(stderr, "nyq: daemon not running (needed for player commands)\n");
+    if (sr < -1) {
+        fprintf(stderr, "nyq: daemon request failed\n");
         return 1;
     }
-    if (sr < 0) {
-        fprintf(stderr, "nyq: daemon request failed\n");
+    if (sr == -1) {
+        /* daemon not running: one-shot fallback */
+        mpris_set_format(format);
+        const char *verb = rest[0];
+        const char *a1 = nrest >= 2 ? rest[1] : NULL;
+
+        if (strcmp(verb, "list") == 0)
+            return mpris_list_players();
+        if (strcmp(verb, "status") == 0)
+            return mpris_oneshot_status(&sel);
+        if (strcmp(verb, "play") == 0)
+            return mpris_oneshot_play(&sel);
+        if (strcmp(verb, "pause") == 0)
+            return mpris_oneshot_pause(&sel);
+        if (strcmp(verb, "play-pause") == 0)
+            return mpris_oneshot_play_pause(&sel);
+        if (strcmp(verb, "stop") == 0)
+            return mpris_oneshot_stop(&sel);
+        if (strcmp(verb, "next") == 0)
+            return mpris_oneshot_track_next(&sel);
+        if (strcmp(verb, "prev") == 0)
+            return mpris_oneshot_track_prev(&sel);
+        if (strcmp(verb, "position") == 0)
+            return mpris_oneshot_position(&sel);
+        if (strcmp(verb, "seek") == 0)
+            return mpris_oneshot_seek(&sel, a1);
+        if (strcmp(verb, "seek-abs") == 0)
+            return mpris_oneshot_seek_abs(&sel, a1);
+        if (strcmp(verb, "volume") == 0)
+            return mpris_oneshot_volume(&sel, a1);
+        if (strcmp(verb, "vol-up") == 0)
+            return mpris_oneshot_vol_up(&sel);
+        if (strcmp(verb, "vol-down") == 0)
+            return mpris_oneshot_vol_down(&sel);
+        if (strcmp(verb, "loop") == 0)
+            return mpris_oneshot_loop(&sel, a1);
+        if (strcmp(verb, "shuffle") == 0)
+            return mpris_oneshot_shuffle(&sel, a1);
+        if (strcmp(verb, "open") == 0)
+            return mpris_oneshot_open(&sel, a1);
+        if (strcmp(verb, "metadata") == 0)
+            return mpris_oneshot_metadata(&sel, nrest - 1, rest + 1);
+        fprintf(stderr, "nyq: unknown player command: %s\n", verb);
         return 1;
     }
     if (strstr(reply, "\"type\":\"error\"")) {

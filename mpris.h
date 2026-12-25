@@ -34,6 +34,31 @@ typedef enum {
 
 bool mpris_selection_matches(const MprisSelection *sel, const char *busname);
 
+/* One-shot fallbacks used when the daemon is not running. All print
+ * JSON to stdout and return 0 on success, -1 on error. */
+int mpris_oneshot_status(const MprisSelection *sel);
+int mpris_oneshot_play_pause(const MprisSelection *sel);
+int mpris_oneshot_play(const MprisSelection *sel);
+int mpris_oneshot_pause(const MprisSelection *sel);
+int mpris_oneshot_stop(const MprisSelection *sel);
+int mpris_oneshot_track_next(const MprisSelection *sel);
+int mpris_oneshot_track_prev(const MprisSelection *sel);
+int mpris_oneshot_position(const MprisSelection *sel);
+int mpris_oneshot_seek(const MprisSelection *sel, const char *offset);
+int mpris_oneshot_seek_abs(const MprisSelection *sel, const char *position);
+int mpris_oneshot_vol_up(const MprisSelection *sel);
+int mpris_oneshot_vol_down(const MprisSelection *sel);
+int mpris_oneshot_volume(const MprisSelection *sel, const char *level);
+int mpris_oneshot_loop(const MprisSelection *sel, const char *mode);
+int mpris_oneshot_shuffle(const MprisSelection *sel, const char *mode);
+int mpris_oneshot_open(const MprisSelection *sel, const char *uri);
+int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *args);
+
+void mpris_set_format(const char *fmt);
+
+/* Print every MPRIS player name. */
+int mpris_list_players(void);
+
 /* Apply one action to a player and return its fresh state as a JSON
  * object the caller owns (type "player", "loop" or "shuffle"). */
 cJSON *mpris_apply_action(sd_bus *bus, const char *busname, MprisCmd cmd, const char *arg);
