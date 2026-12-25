@@ -12,7 +12,6 @@
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
-#include <pthread.h>
 #include <poll.h>
 #include <time.h>
 #include <sys/epoll.h>
@@ -38,9 +37,6 @@
 #define MAX_PW_CLIENTS 64
 #define MAX_PLAYERS MPRIS_MAX_PLAYERS
 #define MAX_CLIENTS SOCK_MAX_CLIENTS
-#define EVENT_QUEUE_SIZE 64
-
-#define WAKEUP_BYTE 'e'
 
 #define MPRIS_PREFIX "org.mpris.MediaPlayer2."
 #define MPRIS_PATH "/org/mpris/MediaPlayer2"
@@ -49,58 +45,14 @@
 #define DBUS_NAME "org.freedesktop.DBus"
 #define DBUS_PATH "/org/freedesktop/DBus"
 
-/* Event queue (PW thread -> main thread) */
-
+/* Socket clients live in daemon_run; callbacks reach them through here. */
 typedef struct {
-    char *json;
-    char kind[32];
-    bool internal;
-} Event;
+    SockClient *clients;
+    int *n_clients;
+    int epfd;
+} ServerState;
 
-typedef struct {
-    Event items[EVENT_QUEUE_SIZE];
-    int head, tail;
-    pthread_mutex_t lock;
-} EventQueue;
-
-static EventQueue eq = {.lock = PTHREAD_MUTEX_INITIALIZER};
-
-/* Takes ownership of json. */
-static void eq_push(char *json, const char *kind, bool internal) {
-    pthread_mutex_lock(&eq.lock);
-    int next = (eq.tail + 1) % EVENT_QUEUE_SIZE;
-    if (next != eq.head) {
-        eq.items[eq.tail].json = json;
-        s_copy(eq.items[eq.tail].kind, sizeof(eq.items[eq.tail].kind), kind ? kind : "");
-        eq.items[eq.tail].internal = internal;
-        json = NULL;
-        eq.tail = next;
-    }
-    pthread_mutex_unlock(&eq.lock);
-
-    if (json) {
-        static bool warned = false;
-        if (!warned) {
-            log_warn("event queue full, dropping events");
-            warned = true;
-        }
-        free(json);
-    }
-}
-
-/* Copies the oldest event out; the caller frees ev->json. */
-static bool eq_pop(Event *ev) {
-    pthread_mutex_lock(&eq.lock);
-    if (eq.head == eq.tail) {
-        pthread_mutex_unlock(&eq.lock);
-        return false;
-    }
-    *ev = eq.items[eq.head];
-    eq.items[eq.head].json = NULL;
-    eq.head = (eq.head + 1) % EVENT_QUEUE_SIZE;
-    pthread_mutex_unlock(&eq.lock);
-    return true;
-}
+static ServerState *g_server = NULL;
 
 /* Every kind we put on the wire. The eww scripts match these strings. */
 enum EventKind {
@@ -163,29 +115,50 @@ static const char *kind_name(enum EventKind kind) {
 
 /* JSON helpers using cJSON */
 
-/* Serialize a cJSON object to a newline-terminated string and push
- * it onto the event queue. Frees root. */
-static void eq_push_json_ex(cJSON *root, bool internal) {
+static cJSON *build_snapshot(const char *changed);
+static bool has_snapshot_client(SockClient *clients, int n_clients);
+static void clients_epoll_update(int epfd, SockClient *clients, int n_clients);
+
+/* Broadcast one event line to delta clients, then a fresh snapshot to
+ * snapshot clients, in delta-then-snapshot order. Frees line. */
+static void emit_line(char *line, const char *kind) {
+    if (!g_server) {
+        free(line);
+        return;
+    }
+    if (line)
+        sock_broadcast_delta(g_server->clients, g_server->n_clients, line);
+    if (has_snapshot_client(g_server->clients, *g_server->n_clients)) {
+        cJSON *root = build_snapshot(kind);
+        char *snap = json_line(root);
+        cJSON_Delete(root);
+        if (snap) {
+            sock_broadcast_snapshot(g_server->clients, g_server->n_clients, snap);
+            free(snap);
+        }
+    }
+    free(line);
+    clients_epoll_update(g_server->epfd, g_server->clients, *g_server->n_clients);
+}
+
+/* Serialize a cJSON object to a newline-terminated string and broadcast
+ * it. Frees root. */
+static void emit_event_json(cJSON *root) {
     cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
     if (!cJSON_IsString(kind))
         kind = cJSON_GetObjectItemCaseSensitive(root, "type");
-    char kind_name[32] = "";
+    char kind_str[32] = "";
     if (cJSON_IsString(kind) && kind->valuestring)
-        s_copy(kind_name, sizeof(kind_name), kind->valuestring);
+        s_copy(kind_str, sizeof(kind_str), kind->valuestring);
 
     char *line = json_line(root);
     cJSON_Delete(root);
-    if (line)
-        eq_push(line, kind_name, internal);
-}
-
-static void eq_push_json(cJSON *root) {
-    eq_push_json_ex(root, false);
+    emit_line(line, kind_str);
 }
 
 /* Event that only refreshes snapshot clients (e.g. link changes). */
-static void eq_push_internal(enum EventKind kind) {
-    eq_push(NULL, kind_name(kind), true);
+static void emit_internal(enum EventKind kind) {
+    emit_line(NULL, kind_name(kind));
 }
 
 static void push_sink_switch_event(const char *name) {
@@ -193,7 +166,7 @@ static void push_sink_switch_event(const char *name) {
     cJSON_AddStringToObject(root, "type", "sink-switch");
     cJSON_AddStringToObject(root, "kind", kind_name(KIND_DEFAULT_SINK));
     cJSON_AddStringToObject(root, "name", name);
-    eq_push_json(root);
+    emit_event_json(root);
 }
 
 static cJSON *player_to_json(const MprisPlayer *p) {
@@ -206,7 +179,7 @@ static cJSON *player_to_json(const MprisPlayer *p) {
 static void push_player_event(const MprisPlayer *p, enum EventKind kind) {
     cJSON *root = player_to_json(p);
     cJSON_AddStringToObject(root, "kind", kind_name(kind));
-    eq_push_json(root);
+    emit_event_json(root);
 }
 
 /* Most significant MPRIS change between two states. */
@@ -309,7 +282,7 @@ static cJSON *sink_to_json(const DaemonSink *sink, bool is_default) {
 static void push_sink_event(const DaemonSink *sink, bool is_default, enum EventKind kind) {
     cJSON *root = sink_to_json(sink, is_default);
     cJSON_AddStringToObject(root, "kind", kind_name(kind));
-    eq_push_json(root);
+    emit_event_json(root);
 }
 
 static cJSON *stream_to_json(const DaemonStream *stream, const char *event) {
@@ -328,11 +301,11 @@ static void push_stream_event(const DaemonStream *stream, enum EventKind kind) {
     const char *event = kind == KIND_STREAM_ADDED ? "added" : "removed";
     cJSON *root = stream_to_json(stream, event);
     cJSON_AddStringToObject(root, "kind", kind_name(kind));
-    eq_push_json(root);
+    emit_event_json(root);
 }
 
 typedef struct {
-    struct pw_thread_loop *loop;
+    struct pw_loop *loop;
     struct pw_context *ctx;
     struct pw_core *core;
     struct pw_registry *registry;
@@ -355,7 +328,6 @@ typedef struct {
     DaemonPwClient clients[MAX_PW_CLIENTS];
     int n_pw_clients;
 
-    int wakeup_fd;
 } PwDaemon;
 
 static PwDaemon *g_pw = NULL;
@@ -370,12 +342,6 @@ static void pw_subscribe_sink(DaemonSink *sink);
 static void pw_subscribe_stream(DaemonStream *stream);
 static void push_stream_player_event(DaemonStream *stream, double volume, bool muted,
                                      enum NodeChange change);
-
-static void notify_main_thread(int fd) {
-    char b = WAKEUP_BYTE;
-    ssize_t r = write(fd, &b, 1);
-    (void)r;
-}
 
 static DaemonPwClient *pw_find_client(PwDaemon *d, uint32_t id) {
     for (int i = 0; i < d->n_pw_clients; i++) {
@@ -525,7 +491,6 @@ static void on_node_param_daemon(void *data, int seq, uint32_t id, uint32_t inde
         return;
 
     obj->emit(obj);
-    notify_main_thread(g_pw->wakeup_fd);
 }
 
 static void on_sink_info_daemon(void *data, const struct pw_node_info *info) {
@@ -538,7 +503,6 @@ static void on_sink_info_daemon(void *data, const struct pw_node_info *info) {
         if (g_pw) {
             bool def = strcmp(sink->name, g_pw->default_name) == 0;
             push_sink_event(sink, def, KIND_SINK);
-            notify_main_thread(g_pw->wakeup_fd);
         }
     }
 }
@@ -610,7 +574,6 @@ static int on_metadata_property_daemon(void *data, uint32_t subject, const char 
         }
     }
 
-    notify_main_thread(d->wakeup_fd);
     return 0;
 }
 
@@ -741,12 +704,11 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
                     cJSON *root = stream_to_json(st, "moved");
                     cJSON_AddStringToObject(root, "kind", kind_name(KIND_STREAM_MOVED));
                     cJSON_AddStringToObject(root, "sink", sk->nick[0] ? sk->nick : sk->name);
-                    eq_push_json(root);
+                    emit_event_json(root);
                 }
                 s_copy(st->last_sink, sizeof(st->last_sink), sk->name);
             }
-            eq_push_internal(KIND_LINK);
-            notify_main_thread(d->wakeup_fd);
+            emit_internal(KIND_LINK);
         }
         return;
     }
@@ -821,7 +783,6 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
 
             pw_subscribe_stream(stream);
             push_stream_event(stream, KIND_STREAM_ADDED);
-            notify_main_thread(d->wakeup_fd);
             return;
         }
 
@@ -877,8 +838,7 @@ static void on_global_daemon(void *data, uint32_t id, uint32_t permissions, cons
         cJSON_AddStringToObject(root, "event", "added");
         cJSON_AddStringToObject(root, "kind", kind_name(KIND_SINK_ADDED));
         cJSON_AddBoolToObject(root, "default", is_def);
-        eq_push_json(root);
-        notify_main_thread(d->wakeup_fd);
+        emit_event_json(root);
     }
 }
 
@@ -894,8 +854,7 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
                 cJSON_AddStringToObject(root, "nick", d->sinks[i].nick);
             cJSON_AddStringToObject(root, "event", "removed");
             cJSON_AddStringToObject(root, "kind", kind_name(KIND_SINK_REMOVED));
-            eq_push_json(root);
-            notify_main_thread(d->wakeup_fd);
+            emit_event_json(root);
 
             /* destroying here runs the proxy destroy callbacks now, so the
              * slot cannot be reused while its hooks are still live */
@@ -914,7 +873,6 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
                 daemon_advance_focus(d, +1, i);
             push_stream_event(&d->streams[i], KIND_STREAM_REMOVED);
             d->streams[i].base.id = 0;
-            notify_main_thread(d->wakeup_fd);
             if (d->streams[i].base.node)
                 pw_proxy_destroy((struct pw_proxy *)d->streams[i].base.node);
             break;
@@ -928,8 +886,7 @@ static void on_global_remove_daemon(void *data, uint32_t id) {
     }
 
     if (pw_link_map_remove(&d->links, id)) {
-        eq_push_internal(KIND_LINK);
-        notify_main_thread(d->wakeup_fd);
+        emit_internal(KIND_LINK);
     }
 
     for (int i = 0; i < d->n_pw_clients; i++) {
@@ -955,12 +912,10 @@ typedef struct BusDaemon {
     sd_bus_slot *switch_slot;
     MprisPlayer players[MAX_PLAYERS];
     int n_players;
-    int wakeup_fd;
     char focused_player[64];
 } BusDaemon;
 
 static BusDaemon *g_bus = NULL;
-static pthread_mutex_t g_bus_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Player helpers */
 
@@ -997,10 +952,10 @@ static MprisPlayer *bus_find_by_name(BusDaemon *b, const char *name) {
     return NULL;
 }
 
-/* Called from the PW thread. Looks up the MPRIS player by pid first,
+/* Called from a PW callback. Looks up the MPRIS player by pid first,
  * then falls back to name matching, copies whatever metadata we already
  * have, and marks needs_fetch if the title is still empty so the main
- * thread can do a proper D-Bus round-trip. */
+ * loop can do a proper D-Bus round-trip. */
 static void push_stream_player_event(DaemonStream *stream, double volume, bool muted,
                                      enum NodeChange change) {
     MprisPlayer event = {0};
@@ -1014,7 +969,6 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
     pid_t pid = stream->pid;
     uint32_t client_id = stream->client_id;
 
-    pthread_mutex_lock(&g_bus_lock);
     if (g_bus) {
         MprisPlayer *p = NULL;
         DaemonPwClient *client = NULL;
@@ -1042,7 +996,6 @@ static void push_stream_player_event(DaemonStream *stream, double volume, bool m
                 event.needs_fetch = true;
         }
     }
-    pthread_mutex_unlock(&g_bus_lock);
 
     push_player_event(&event, change == NODE_CHANGE_MUTE ? KIND_PLAYER_MUTE : KIND_PLAYER_VOLUME);
 }
@@ -1058,7 +1011,7 @@ static MprisPlayer *bus_add_player(BusDaemon *b, const char *busname) {
     return p;
 }
 
-static void bus_emit_player(BusDaemon *b, MprisPlayer *p, enum EventKind kind);
+static void bus_emit_player(MprisPlayer *p, enum EventKind kind);
 
 static void emit_player_switch(BusDaemon *b, const char *name) {
     s_copy(b->focused_player, sizeof(b->focused_player), name ? name : "");
@@ -1066,7 +1019,7 @@ static void emit_player_switch(BusDaemon *b, const char *name) {
     cJSON_AddStringToObject(root, "type", "player-switch");
     cJSON_AddStringToObject(root, "kind", kind_name(KIND_PLAYER_SWITCH));
     cJSON_AddStringToObject(root, "name", name ? name : "");
-    eq_push_json(root);
+    emit_event_json(root);
 }
 
 static void emit_player_and_switch(BusDaemon *b, const char *name, enum EventKind kind) {
@@ -1077,14 +1030,12 @@ static void emit_player_and_switch(BusDaemon *b, const char *name, enum EventKin
     emit_player_switch(b, name);
     MprisPlayer *p = bus_find_by_name(b, name);
     if (p) {
-        bus_emit_player(b, p, kind);
+        bus_emit_player(p, kind);
     } else {
-        notify_main_thread(b->wakeup_fd);
     }
 }
 
 static void bus_remove_player(BusDaemon *b, const char *busname) {
-    pthread_mutex_lock(&g_bus_lock);
     for (int i = 0; i < b->n_players; i++) {
         if (strcmp(b->players[i].busname, busname) == 0) {
             bool was_focused = strcmp(b->players[i].shortname, b->focused_player) == 0;
@@ -1098,49 +1049,41 @@ static void bus_remove_player(BusDaemon *b, const char *busname) {
             } else if (was_focused) {
                 emit_player_and_switch(b, b->players[0].shortname, KIND_PLAYER);
             }
-            notify_main_thread(b->wakeup_fd);
-            pthread_mutex_unlock(&g_bus_lock);
             return;
         }
     }
-    pthread_mutex_unlock(&g_bus_lock);
 }
 
-static void bus_emit_player(BusDaemon *b, MprisPlayer *p, enum EventKind kind) {
+static void bus_emit_player(MprisPlayer *p, enum EventKind kind) {
     push_player_event(p, kind);
-    notify_main_thread(b->wakeup_fd);
 }
 
 /* Fetch player state from D-Bus */
 
-/* If any player was matched by the PW thread but had no title yet,
- * fetch full metadata now and re-emit.  Called on the main thread only,
- * after draining the event queue, so D-Bus calls are safe here. */
+/* If any player matched a stream but has no title yet, fetch full
+ * metadata now and re-emit. Called from the main loop, where D-Bus
+ * calls are safe. */
 static void bus_flush_pending_fetches(BusDaemon *b) {
     MprisPlayer pending[MAX_PLAYERS];
     int n_pending = 0;
 
-    pthread_mutex_lock(&g_bus_lock);
     for (int i = 0; i < b->n_players && n_pending < MAX_PLAYERS; i++) {
         if (b->players[i].needs_fetch) {
             b->players[i].needs_fetch = false;
             pending[n_pending++] = b->players[i];
         }
     }
-    pthread_mutex_unlock(&g_bus_lock);
 
     for (int i = 0; i < n_pending; i++) {
         MprisPlayer *p = &pending[i];
         mpris_fetch_player_state(b->bus, p);
 
-        pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *orig = bus_find_by_busname(b, p->busname);
         if (orig) {
             enum EventKind kind = player_change_kind(orig, p);
             player_apply(orig, p);
-            bus_emit_player(b, orig, kind);
+            bus_emit_player(orig, kind);
         }
-        pthread_mutex_unlock(&g_bus_lock);
     }
 }
 
@@ -1162,27 +1105,23 @@ static int on_properties_changed(sd_bus_message *m, void *userdata, sd_bus_error
 
     char busname[256] = {0};
     MprisPlayer tmp = {0};
-    pthread_mutex_lock(&g_bus_lock);
     MprisPlayer *p = bus_find_by_unique(b, sender);
     if (p) {
         s_copy(busname, sizeof(busname), p->busname);
         tmp = *p;
     }
-    pthread_mutex_unlock(&g_bus_lock);
 
     if (!busname[0])
         return 0;
 
     mpris_fetch_player_state(b->bus, &tmp);
 
-    pthread_mutex_lock(&g_bus_lock);
     MprisPlayer *orig = bus_find_by_busname(b, busname);
     if (orig) {
         enum EventKind kind = player_change_kind(orig, &tmp);
         player_apply(orig, &tmp);
-        bus_emit_player(b, orig, kind);
+        bus_emit_player(orig, kind);
     }
-    pthread_mutex_unlock(&g_bus_lock);
     return 0;
 }
 
@@ -1200,13 +1139,11 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
     if (strlen(new_owner) > 0 && strlen(old_owner) == 0) {
         char busname[256] = {0};
         MprisPlayer tmp = {0};
-        pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *p = bus_add_player(b, name);
         if (p) {
             s_copy(busname, sizeof(busname), p->busname);
             tmp = *p;
         }
-        pthread_mutex_unlock(&g_bus_lock);
 
         if (!busname[0])
             return 0;
@@ -1215,16 +1152,14 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
         mpris_resolve_pid(b->bus, &tmp);
         mpris_fetch_player_state(b->bus, &tmp);
 
-        pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *orig = bus_find_by_busname(b, busname);
         if (orig) {
             player_apply(orig, &tmp);
             if (!b->focused_player[0])
                 emit_player_and_switch(b, orig->shortname, KIND_PLAYER_ADDED);
             else
-                bus_emit_player(b, orig, KIND_PLAYER_ADDED);
+                bus_emit_player(orig, KIND_PLAYER_ADDED);
         }
-        pthread_mutex_unlock(&g_bus_lock);
     } else if (strlen(old_owner) > 0 && strlen(new_owner) == 0) {
         bus_remove_player(b, name);
     }
@@ -1238,14 +1173,11 @@ static int on_player_switched(sd_bus_message *m, void *userdata, sd_bus_error *e
     if (sd_bus_message_read(m, "s", &name) < 0)
         return 0;
 
-    pthread_mutex_lock(&g_bus_lock);
     if (!name || !name[0] || strcmp(name, b->focused_player) == 0) {
-        pthread_mutex_unlock(&g_bus_lock);
         return 0;
     }
 
     emit_player_and_switch(b, name, KIND_PLAYER);
-    pthread_mutex_unlock(&g_bus_lock);
     return 0;
 }
 
@@ -1288,22 +1220,18 @@ static void bus_discover_players(BusDaemon *b) {
         if (!active)
             continue;
 
-        pthread_mutex_lock(&g_bus_lock);
         MprisPlayer *p = bus_add_player(b, bname);
         if (p) {
             mpris_resolve_unique(b->bus, p);
             mpris_resolve_pid(b->bus, p);
             mpris_fetch_player_state(b->bus, p);
         }
-        pthread_mutex_unlock(&g_bus_lock);
     }
     sd_bus_message_exit_container(reply);
     sd_bus_message_unref(reply);
 
     if (b->n_players > 0 && !b->focused_player[0]) {
-        pthread_mutex_lock(&g_bus_lock);
         emit_player_and_switch(b, b->players[0].shortname, KIND_PLAYER);
-        pthread_mutex_unlock(&g_bus_lock);
     }
 }
 
@@ -1321,14 +1249,11 @@ static DaemonSink *stream_sink(PwDaemon *d, uint32_t stream_node) {
 static bool daemon_stream_has_player(const char *name) {
     if (!g_bus)
         return false;
-    pthread_mutex_lock(&g_bus_lock);
     for (int i = 0; i < g_bus->n_players; i++) {
         if (strcasecmp(g_bus->players[i].shortname, name) == 0) {
-            pthread_mutex_unlock(&g_bus_lock);
             return true;
         }
     }
-    pthread_mutex_unlock(&g_bus_lock);
     return false;
 }
 
@@ -1394,7 +1319,7 @@ static char *daemon_focus_request(PwDaemon *d, int dir, const char *name) {
     char target_name[256] = {0};
     bool found = false;
 
-    pw_thread_loop_lock(d->loop);
+    pw_loop_lock(d->loop);
     if (name) {
         int best = 0;
         int best_i = -1;
@@ -1419,9 +1344,7 @@ static char *daemon_focus_request(PwDaemon *d, int dir, const char *name) {
         int nc = daemon_focus_candidates(d, cand, MAX_STREAMS);
         char bus_focused[64] = {0};
         if (g_bus) {
-            pthread_mutex_lock(&g_bus_lock);
             s_copy(bus_focused, sizeof(bus_focused), g_bus->focused_player);
-            pthread_mutex_unlock(&g_bus_lock);
         }
         int fidx = daemon_focused_stream_index(d, bus_focused);
         int cur = -1;
@@ -1435,7 +1358,7 @@ static char *daemon_focus_request(PwDaemon *d, int dir, const char *name) {
             found = true;
         }
     }
-    pw_thread_loop_unlock(d->loop);
+    pw_loop_unlock(d->loop);
 
     if (!found)
         return daemon_focus_error(name ? "no app stream matching name" : "no app streams");
@@ -1481,9 +1404,7 @@ static DaemonStream *daemon_resolve_stream(PwDaemon *d, const char *name) {
     if (!name || strcmp(name, "-") == 0) {
         char focused[64] = {0};
         if (g_bus) {
-            pthread_mutex_lock(&g_bus_lock);
             s_copy(focused, sizeof(focused), g_bus->focused_player);
-            pthread_mutex_unlock(&g_bus_lock);
         }
         int idx = daemon_focused_stream_index(d, focused);
         return idx >= 0 ? &d->streams[idx] : NULL;
@@ -1538,7 +1459,7 @@ static char *daemon_apply_sink(PwDaemon *d, char *save) {
     if (!sub)
         return daemon_focus_error("sink command needs a verb");
 
-    pw_thread_loop_lock(d->loop);
+    pw_loop_lock(d->loop);
     char *reply = NULL;
     if (strcmp(sub, "status") == 0) {
         cJSON *root = cJSON_CreateObject();
@@ -1688,7 +1609,7 @@ static char *daemon_apply_sink(PwDaemon *d, char *save) {
     } else {
         reply = daemon_focus_error("unknown sink command");
     }
-    pw_thread_loop_unlock(d->loop);
+    pw_loop_unlock(d->loop);
     return reply;
 }
 
@@ -1696,10 +1617,10 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
     const char *name = strtok_r(NULL, " \t\r\n", &save);
     const char *arg = strtok_r(NULL, " \t\r\n", &save);
 
-    pw_thread_loop_lock(d->loop);
+    pw_loop_lock(d->loop);
     DaemonStream *st = daemon_resolve_stream(d, name);
     if (!st) {
-        pw_thread_loop_unlock(d->loop);
+        pw_loop_unlock(d->loop);
         return daemon_focus_error(name && strcmp(name, "-") != 0 ? "no app stream matching name"
                                                                  : "no focused app");
     }
@@ -1792,7 +1713,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
 
         if (!sk || !d->metadata) {
             cJSON_Delete(root);
-            pw_thread_loop_unlock(d->loop);
+            pw_loop_unlock(d->loop);
             return daemon_focus_error(!d->metadata ? "no default metadata" : "no matching sink");
         }
         char value[16];
@@ -1805,7 +1726,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
     }
     reply = json_line(root);
     cJSON_Delete(root);
-    pw_thread_loop_unlock(d->loop);
+    pw_loop_unlock(d->loop);
     return reply;
 }
 
@@ -1868,20 +1789,18 @@ static char *daemon_player_request(PwDaemon *d, char *line) {
     int n_copies = 0;
     char bus_focused[64] = {0};
     if (g_bus) {
-        pthread_mutex_lock(&g_bus_lock);
         n_copies = g_bus->n_players;
         for (int i = 0; i < n_copies; i++)
             copies[i] = g_bus->players[i];
         s_copy(bus_focused, sizeof(bus_focused), g_bus->focused_player);
-        pthread_mutex_unlock(&g_bus_lock);
     }
 
     char stream_name[256] = {0};
-    pw_thread_loop_lock(d->loop);
+    pw_loop_lock(d->loop);
     int fidx = daemon_focused_stream_index(d, bus_focused);
     if (fidx >= 0)
         s_copy(stream_name, sizeof(stream_name), d->streams[fidx].name);
-    pw_thread_loop_unlock(d->loop);
+    pw_loop_unlock(d->loop);
 
     char focused_shortname[64] = {0};
     int eff_idx = effective_focused_index(copies, n_copies, bus_focused, stream_name);
@@ -2053,13 +1972,10 @@ static cJSON *build_snapshot(const char *changed) {
     char focused_name[64] = {0};
 
     if (g_bus) {
-        pthread_mutex_lock(&g_bus_lock);
         s_copy(focused_name, sizeof(focused_name), g_bus->focused_player);
-        pthread_mutex_unlock(&g_bus_lock);
     }
 
     if (g_pw) {
-        pw_thread_loop_lock(g_pw->loop);
 
         for (int i = 0; i < g_pw->n_sinks; i++) {
             DaemonSink *sk = &g_pw->sinks[i];
@@ -2097,11 +2013,8 @@ static cJSON *build_snapshot(const char *changed) {
             cJSON_AddBoolToObject(item, "focused", is_focused);
             cJSON_AddItemToArray(streams, item);
         }
-
-        pw_thread_loop_unlock(g_pw->loop);
     }
 
-    pthread_mutex_lock(&g_bus_lock);
     cJSON *players = cJSON_AddArrayToObject(root, "players");
     cJSON *focused_json = cJSON_AddObjectToObject(root, "player");
     if (g_bus) {
@@ -2125,7 +2038,6 @@ static cJSON *build_snapshot(const char *changed) {
     } else {
         cJSON_AddStringToObject(root, "focused-player", "");
     }
-    pthread_mutex_unlock(&g_bus_lock);
 
     return root;
 }
@@ -2143,7 +2055,7 @@ static void daemon_resend_pending_volumes(void) {
     if (!g_pw)
         return;
 
-    pw_thread_loop_lock(g_pw->loop);
+    pw_loop_lock(g_pw->loop);
     for (int i = 0; i < g_pw->n_sinks; i++) {
         DaemonSink *sk = &g_pw->sinks[i];
         if (sk->base.id == 0 || !sk->base.has_sent)
@@ -2154,7 +2066,7 @@ static void daemon_resend_pending_volumes(void) {
             sk->base.has_sent = false;
         }
     }
-    pw_thread_loop_unlock(g_pw->loop);
+    pw_loop_unlock(g_pw->loop);
 }
 
 /* Push a fresh Position for the focused player once a second so consumers
@@ -2169,7 +2081,6 @@ static void refresh_position(SockClient *clients, int n_clients) {
     if (!has_snapshot_client(clients, n_clients))
         return;
 
-    pthread_mutex_lock(&g_bus_lock);
     if (g_bus) {
         MprisPlayer *p = bus_find_by_name(g_bus, g_bus->focused_player);
         for (int i = 0; !p && i < g_bus->n_players; i++)
@@ -2183,7 +2094,6 @@ static void refresh_position(SockClient *clients, int n_clients) {
         }
         bus = g_bus->bus;
     }
-    pthread_mutex_unlock(&g_bus_lock);
 
     if (!bus || !busname[0] || strcmp(status, "Playing") != 0)
         return;
@@ -2200,13 +2110,11 @@ static void refresh_position(SockClient *clients, int n_clients) {
     sd_bus_message_unref(reply);
 
     bool found = false;
-    pthread_mutex_lock(&g_bus_lock);
     MprisPlayer *focused = g_bus ? bus_find_by_busname(g_bus, busname) : NULL;
     if (focused) {
         focused->position = (double)pos_us / 1000000.0;
         found = true;
     }
-    pthread_mutex_unlock(&g_bus_lock);
 
     if (found && has_snapshot_client(clients, n_clients)) {
         cJSON *root = build_snapshot(kind_name(KIND_PLAYER_POSITION));
@@ -2290,17 +2198,11 @@ static int bus_timeout_ms(sd_bus *bus) {
 /* Main daemon loop */
 
 int daemon_run(void) {
-    int wakeup[2];
-    if (pipe(wakeup) < 0) {
-        log_err("pipe: %s", strerror(errno));
-        return -1;
-    }
-
     pw_init(NULL, NULL);
 
-    /* Block signals so they arrive via signalfd (PW pattern). The PW thread
-     * inherits this mask. SIGPIPE must be ignored to avoid process kill on
-     * sock_broadcast write to a disconnected client. */
+    /* Block signals so they arrive via signalfd. SIGPIPE must be ignored
+     * to avoid process kill on sock_broadcast write to a disconnected
+     * client. */
     sigset_t sigmask;
     sigemptyset(&sigmask);
     sigaddset(&sigmask, SIGINT);
@@ -2311,7 +2213,6 @@ int daemon_run(void) {
 
     PwDaemon pw = {0};
     g_pw = &pw;
-    pw.wakeup_fd = wakeup[1];
 
     int sigfd = -1;
     int timer_fd = -1;
@@ -2321,42 +2222,42 @@ int daemon_run(void) {
     int n_clients = 0;
     int ret = -1;
 
-    BusDaemon bus = {0};
-    bus.wakeup_fd = wakeup[1];
+    ServerState server = {.clients = clients, .n_clients = &n_clients, .epfd = -1};
+    g_server = &server;
 
-    pw.loop = pw_thread_loop_new("nyq-pw", NULL);
+    BusDaemon bus = {0};
+
+    pw.loop = pw_loop_new(NULL);
     if (!pw.loop) {
-        log_err("pw_thread_loop_new failed");
+        log_err("pw_loop_new failed");
         goto err;
     }
 
-    pw.ctx = pw_context_new(pw_thread_loop_get_loop(pw.loop), NULL, 0);
+    pw.ctx = pw_context_new(pw.loop, NULL, 0);
     if (!pw.ctx) {
         log_err("pw_context_new failed");
         goto err;
     }
 
-    pw_thread_loop_lock(pw.loop);
+    pw_loop_lock(pw.loop);
     pw.core = pw_context_connect(pw.ctx, NULL, 0);
     if (!pw.core) {
-        pw_thread_loop_unlock(pw.loop);
+        pw_loop_unlock(pw.loop);
         log_err("pw_context_connect failed");
         goto err;
     }
 
     pw.registry = pw_core_get_registry(pw.core, PW_VERSION_REGISTRY, 0);
     if (!pw.registry) {
-        pw_thread_loop_unlock(pw.loop);
+        pw_loop_unlock(pw.loop);
         log_err("pw_core_get_registry failed");
         goto err;
     }
     pw_registry_add_listener(pw.registry, &pw.registry_listener, &registry_events_daemon, &pw);
-    pw_thread_loop_unlock(pw.loop);
+    pw_loop_unlock(pw.loop);
 
     /* D-Bus */
-    pthread_mutex_lock(&g_bus_lock);
     g_bus = &bus;
-    pthread_mutex_unlock(&g_bus_lock);
 
     int r = sd_bus_open_user(&bus.bus);
     if (r < 0) {
@@ -2386,9 +2287,9 @@ int daemon_run(void) {
 
     bus_discover_players(&bus);
 
-    /* Start the PipeWire thread only after the startup D-Bus round-trips,
-     * so they cannot run while this thread holds g_bus_lock. */
-    pw_thread_loop_start(pw.loop);
+    /* The PipeWire loop is driven from the epoll loop below (via
+     * pw_loop_get_fd + pw_loop_iterate), so no PW events dispatch until
+     * epoll runs -- after the startup D-Bus round-trips above. */
 
     /* Socket */
     server_fd = sock_server_init();
@@ -2402,10 +2303,13 @@ int daemon_run(void) {
         goto err;
     }
 
+    server.epfd = epfd;
+
     struct epoll_event ev = {0};
+    int pw_fd = pw_loop_get_fd(pw.loop);
     ev.events = EPOLLIN;
-    ev.data.fd = wakeup[0];
-    epoll_ctl(epfd, EPOLL_CTL_ADD, wakeup[0], &ev);
+    ev.data.fd = pw_fd;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, pw_fd, &ev);
 
     int bus_fd = sd_bus_get_fd(bus.bus);
     ev.events = EPOLLIN;
@@ -2445,6 +2349,7 @@ int daemon_run(void) {
     log_info("daemon started");
 
     struct epoll_event events[16];
+    pw_loop_enter(pw.loop);
     while (g_running) {
         int n = epoll_wait(epfd, events, 16, bus_timeout_ms(bus.bus));
         if (n < 0) {
@@ -2458,38 +2363,27 @@ int daemon_run(void) {
             while (sd_bus_process(bus.bus, NULL) > 0) {
             }
             bus_epoll_update(epfd, bus_fd, bus.bus);
+            bus_flush_pending_fetches(&bus);
             continue;
         }
 
         for (int i = 0; i < n; i++) {
             int fd = events[i].data.fd;
 
-            if (fd == wakeup[0]) {
-                char buf[64];
-                ssize_t nr = read(wakeup[0], buf, sizeof(buf));
-                (void)nr;
-                Event event;
-                while (eq_pop(&event)) {
-                    char *snap = NULL;
-                    if (has_snapshot_client(clients, n_clients)) {
-                        cJSON *root = build_snapshot(event.kind);
-                        snap = json_line(root);
-                        cJSON_Delete(root);
-                    }
-                    if (event.json)
-                        sock_broadcast_delta(clients, &n_clients, event.json);
-                    if (snap)
-                        sock_broadcast_snapshot(clients, &n_clients, snap);
-                    free(snap);
-                    free(event.json);
-                }
-                clients_epoll_update(epfd, clients, n_clients);
+            if (fd == pw_fd) {
+                int res;
+                do {
+                    res = pw_loop_iterate(pw.loop, 0);
+                } while (res > 0 && pw_loop_check(pw.loop) > 0);
+                if (res < 0 && res != -EINTR)
+                    log_warn("pw_loop_iterate: %s", strerror(-res));
                 bus_flush_pending_fetches(&bus);
 
             } else if (fd == bus_fd) {
                 while (sd_bus_process(bus.bus, NULL) > 0) {
                 }
                 bus_epoll_update(epfd, bus_fd, bus.bus);
+                bus_flush_pending_fetches(&bus);
 
             } else if (fd == sigfd) {
                 struct signalfd_siginfo info;
@@ -2522,7 +2416,7 @@ int daemon_run(void) {
 
                 /* Send current state to the newly connected client */
                 bool alive = true;
-                pw_thread_loop_lock(pw.loop);
+                pw_loop_lock(pw.loop);
                 for (int j = 0; j < pw.n_sinks && alive; j++) {
                     if (pw.sinks[j].base.id == 0)
                         continue;
@@ -2536,12 +2430,10 @@ int daemon_run(void) {
                     alive =
                         queue_client_json(&clients[ci], stream_to_json(&pw.streams[j], "added"));
                 }
-                pw_thread_loop_unlock(pw.loop);
+                pw_loop_unlock(pw.loop);
 
-                pthread_mutex_lock(&g_bus_lock);
                 for (int j = 0; j < bus.n_players && alive; j++)
                     alive = queue_client_json(&clients[ci], player_to_json(&bus.players[j]));
-                pthread_mutex_unlock(&g_bus_lock);
 
                 if (!alive)
                     client_remove(clients, &n_clients, ci, epfd);
@@ -2649,6 +2541,8 @@ int daemon_run(void) {
         }
     }
 
+    pw_loop_leave(pw.loop);
+
     log_info("daemon stopping");
     ret = 0;
     goto cleanup;
@@ -2667,12 +2561,7 @@ cleanup:
         close(server_fd);
     if (epfd >= 0)
         close(epfd);
-    close(wakeup[0]);
-    close(wakeup[1]);
-
-    pthread_mutex_lock(&g_bus_lock);
     g_bus = NULL;
-    pthread_mutex_unlock(&g_bus_lock);
 
     sd_bus_slot_unref(bus.props_slot);
     sd_bus_slot_unref(bus.name_slot);
@@ -2680,8 +2569,7 @@ cleanup:
     sd_bus_unref(bus.bus);
 
     if (pw.loop) {
-        pw_thread_loop_stop(pw.loop);
-        pw_thread_loop_lock(pw.loop);
+        pw_loop_lock(pw.loop);
         if (pw.core) {
             for (int i = 0; i < pw.n_sinks; i++) {
                 if (pw.sinks[i].base.node)
@@ -2703,10 +2591,10 @@ cleanup:
             }
             pw_core_disconnect(pw.core);
         }
-        pw_thread_loop_unlock(pw.loop);
+        pw_loop_unlock(pw.loop);
         if (pw.ctx)
             pw_context_destroy(pw.ctx);
-        pw_thread_loop_destroy(pw.loop);
+        pw_loop_destroy(pw.loop);
     }
     pw_deinit();
 
