@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <math.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -259,6 +260,10 @@ typedef struct {
     struct spa_hook proxy_listener;
     struct spa_hook node_listener;
     float level;
+    float desired_level;
+    bool has_desired;
+    float sent_level;
+    bool has_sent;
     bool muted;
     uint32_t n_channels;
     bool subscribed;
@@ -359,6 +364,7 @@ static PwDaemon *g_pw = NULL;
 /* Forward declarations */
 
 static int daemon_focused_stream_index(PwDaemon *d, const char *bus_focused_name);
+static void daemon_sink_send_volume(DaemonSink *sink, float level);
 static void daemon_advance_focus(PwDaemon *d, int dir, int exclude_idx);
 static void pw_bind_sink_device(PwDaemon *d, DaemonSink *sink);
 static void pw_subscribe_sink(DaemonSink *sink);
@@ -455,6 +461,20 @@ static const struct pw_device_events device_events_daemon = {
     .param = on_device_param_daemon,
 };
 
+/* One step toward the target: rapid scrolls must not jump the device
+ * straight to the accumulated desired level in a single apply. */
+static float daemon_step_toward(float actual, float desired) {
+    if (desired > actual) {
+        float up = volume_step(actual, +5);
+        return up < desired ? up : desired;
+    }
+    if (desired < actual) {
+        float dn = volume_step(actual, -5);
+        return dn > desired ? dn : desired;
+    }
+    return desired;
+}
+
 /* Sink node param callback */
 
 static void on_node_param_daemon(void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
@@ -479,6 +499,18 @@ static void on_node_param_daemon(void *data, int seq, uint32_t id, uint32_t inde
     if (have_volumes) {
         new_level = linear_to_perceptual(vols[0]);
         new_channels = n_vals;
+    }
+
+    /* echo reached the target: later steps base on level again */
+    if (have_volumes && obj->has_desired && fabsf(new_level - obj->desired_level) < 0.01f)
+        obj->has_desired = false;
+
+    /* previous send echoed: release the next step toward desired */
+    if (have_volumes && obj->has_sent && fabsf(new_level - obj->sent_level) < 0.01f) {
+        obj->has_sent = false;
+        if (obj->has_desired && fabsf(obj->desired_level - obj->sent_level) >= 0.01f)
+            daemon_sink_send_volume(SPA_CONTAINER_OF(obj, DaemonSink, base),
+                                    daemon_step_toward(new_level, obj->desired_level));
     }
 
     if (new_level == obj->level && muted == obj->muted && obj->n_channels == new_channels)
@@ -1532,6 +1564,34 @@ static void daemon_set_sink_route(DaemonSink *sink, const float *vols, uint32_t 
     pw_device_set_param(sink->device, SPA_PARAM_Route, 0, param);
 }
 
+/* Send one sink volume change and mark it in flight;
+ * the echo in on_node_param_daemon releases the next one. */
+static void daemon_sink_send_volume(DaemonSink *sink, float level) {
+    /* An unchanged level produces no echo, so sending it would leave
+     * has_sent set until the tick rescues it. */
+    if (fabsf(level - sink->base.level) < 0.01f)
+        return;
+
+    float linear = perceptual_to_linear(level);
+    uint32_t n_ch = sink->base.n_channels;
+
+    if (sink->device && sink->card_device >= 0 && sink->route_index >= 0) {
+        float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
+        if (!vols)
+            return;
+        for (uint32_t i = 0; i < n_ch; i++)
+            vols[i] = linear;
+        daemon_set_sink_route(sink, vols, n_ch, false, true, false);
+        free(vols);
+    } else if (sink->base.node) {
+        daemon_set_node_volume(sink->base.node, n_ch, linear);
+    } else {
+        return;
+    }
+    sink->base.sent_level = level;
+    sink->base.has_sent = true;
+}
+
 static char *daemon_apply_sink(PwDaemon *d, char *save) {
     const char *sub = strtok_r(NULL, " \t\r\n", &save);
     if (!sub)
@@ -1644,12 +1704,14 @@ static char *daemon_apply_sink(PwDaemon *d, char *save) {
         if (!sk) {
             reply = daemon_focus_error("no default sink");
         } else if (strcmp(sub, "mute") == 0) {
-            sk->base.muted = !sk->base.muted;
+            bool new_mute = !sk->base.muted;
             if (sk->device && sk->card_device >= 0 && sk->route_index >= 0)
-                daemon_set_sink_route(sk, NULL, 0, sk->base.muted, false, true);
+                daemon_set_sink_route(sk, NULL, 0, new_mute, false, true);
             else if (sk->base.node)
-                daemon_set_node_mute(sk->base.node, sk->base.muted);
-            cJSON *root = sink_to_json(sk, true);
+                daemon_set_node_mute(sk->base.node, new_mute);
+            DaemonSink tmp = *sk;
+            tmp.base.muted = new_mute;
+            cJSON *root = sink_to_json(&tmp, true);
             cJSON_AddBoolToObject(root, "reply", true);
             reply = json_line(root);
             cJSON_Delete(root);
@@ -1665,24 +1727,17 @@ static char *daemon_apply_sink(PwDaemon *d, char *save) {
                 }
             } else {
                 int delta = sub[4] == 'u' ? +5 : -5;
-                new_level = volume_step(sk->base.level, delta);
+                new_level = volume_step(
+                    sk->base.has_desired ? sk->base.desired_level : sk->base.level, delta);
             }
             if (ok) {
-                float linear = perceptual_to_linear(new_level);
-                uint32_t n_ch = sk->base.n_channels;
-                if (sk->device && sk->card_device >= 0 && sk->route_index >= 0) {
-                    float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
-                    if (vols) {
-                        for (uint32_t i = 0; i < n_ch; i++)
-                            vols[i] = linear;
-                        daemon_set_sink_route(sk, vols, n_ch, false, true, false);
-                        free(vols);
-                    }
-                } else if (sk->base.node) {
-                    daemon_set_node_volume(sk->base.node, n_ch, linear);
-                }
-                sk->base.level = new_level;
-                cJSON *root = sink_to_json(sk, true);
+                sk->base.desired_level = new_level;
+                sk->base.has_desired = true;
+                if (!sk->base.has_sent || strcmp(sub, "vol-set") == 0)
+                    daemon_sink_send_volume(sk, new_level);
+                DaemonSink tmp = *sk;
+                tmp.base.level = new_level;
+                cJSON *root = sink_to_json(&tmp, true);
                 cJSON_AddBoolToObject(root, "reply", true);
                 reply = json_line(root);
                 cJSON_Delete(root);
@@ -1714,7 +1769,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
         if (arg) {
             double target = strtod(arg, NULL);
             if (arg[0] == '+' || arg[0] == '-')
-                target = st->base.level + target;
+                target = (st->base.has_desired ? st->base.desired_level : st->base.level) + target;
             if (target > 1.0)
                 target = 1.0;
             if (target < 0.0)
@@ -1722,13 +1777,17 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
             if (st->base.node)
                 daemon_set_node_volume(st->base.node, st->base.n_channels,
                                        perceptual_to_linear((float)target));
-            st->base.level = (float)target;
+            st->base.desired_level = (float)target;
+            st->base.has_desired = true;
         }
         cJSON_AddStringToObject(root, "type", "app");
         cJSON_AddStringToObject(root, "name", st->name);
-        cJSON_AddNumberToObject(root, "level", (double)st->base.level);
+        cJSON_AddNumberToObject(root, "level",
+                                (double)(arg ? st->base.desired_level : st->base.level));
         cJSON_AddBoolToObject(root, "muted", st->base.muted);
-        cJSON_AddStringToObject(root, "icon", volume_icon(st->base.level, st->base.muted));
+        cJSON_AddStringToObject(
+            root, "icon",
+            volume_icon(arg ? st->base.desired_level : st->base.level, st->base.muted));
     } else if (strcmp(op, "app-mute") == 0) {
         bool new_mute = !st->base.muted;
         if (arg && (strcmp(arg, "on") == 0 || strcmp(arg, "1") == 0))
@@ -1737,12 +1796,11 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
             new_mute = false;
         if (st->base.node)
             daemon_set_node_mute(st->base.node, new_mute);
-        st->base.muted = new_mute;
         cJSON_AddStringToObject(root, "type", "app");
         cJSON_AddStringToObject(root, "name", st->name);
         cJSON_AddNumberToObject(root, "level", (double)st->base.level);
-        cJSON_AddBoolToObject(root, "muted", st->base.muted);
-        cJSON_AddStringToObject(root, "icon", volume_icon(st->base.level, st->base.muted));
+        cJSON_AddBoolToObject(root, "muted", new_mute);
+        cJSON_AddStringToObject(root, "icon", volume_icon(st->base.level, new_mute));
     } else {
         int dir = 0;
         if (arg && strcmp(arg, "--next") == 0)
@@ -1819,6 +1877,226 @@ static char *daemon_apply_request(PwDaemon *d, char *line) {
                strcmp(op, "app-move") == 0))
         return daemon_apply_app(d, op, save);
     return NULL;
+}
+
+static cJSON *stopped_player_reply(void) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "player");
+    cJSON_AddStringToObject(root, "name", "player");
+    cJSON_AddStringToObject(root, "status", "Stopped");
+    cJSON_AddBoolToObject(root, "reply", true);
+    return root;
+}
+
+static char *daemon_player_request(PwDaemon *d, char *line) {
+    char *save = NULL;
+    MprisSelection sel = {0};
+    const char *verb = NULL;
+    char *vargs[16];
+    int nvarg = 0;
+
+    for (char *t = strtok_r(line, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) {
+        if (!verb) {
+            if (strcmp(t, "--all-players") == 0)
+                sel.all = true;
+            else if (strncmp(t, "--player=", 9) == 0)
+                sel.player = t + 9;
+            else if (strcmp(t, "--player") == 0 && save && *save)
+                sel.player = strtok_r(NULL, " \t\r\n", &save);
+            else if (strncmp(t, "--ignore-player=", 16) == 0)
+                sel.ignore = t + 16;
+            else if (strcmp(t, "--ignore-player") == 0 && save && *save)
+                sel.ignore = strtok_r(NULL, " \t\r\n", &save);
+            else
+                verb = t;
+        } else if (nvarg < 16) {
+            vargs[nvarg++] = t;
+        }
+    }
+    if (!verb)
+        return daemon_focus_error("player command needs a verb");
+
+    MprisPlayer copies[MPRIS_MAX_PLAYERS];
+    int n_copies = 0;
+    char bus_focused[64] = {0};
+    if (g_bus) {
+        pthread_mutex_lock(&g_bus_lock);
+        n_copies = g_bus->n_players;
+        for (int i = 0; i < n_copies; i++)
+            copies[i] = g_bus->players[i];
+        s_copy(bus_focused, sizeof(bus_focused), g_bus->focused_player);
+        pthread_mutex_unlock(&g_bus_lock);
+    }
+
+    char stream_name[256] = {0};
+    pw_thread_loop_lock(d->loop);
+    int fidx = daemon_focused_stream_index(d, bus_focused);
+    if (fidx >= 0)
+        s_copy(stream_name, sizeof(stream_name), d->streams[fidx].name);
+    pw_thread_loop_unlock(d->loop);
+
+    char focused_shortname[64] = {0};
+    s_copy(focused_shortname, sizeof(focused_shortname), bus_focused);
+    if (stream_name[0]) {
+        for (int i = 0; i < n_copies; i++)
+            if (strcasecmp(copies[i].shortname, stream_name) == 0) {
+                s_copy(focused_shortname, sizeof(focused_shortname), copies[i].shortname);
+                break;
+            }
+    }
+
+    /* own connection: blocking calls must not disturb the daemon bus */
+    sd_bus *bus = NULL;
+    if (sd_bus_open_user(&bus) < 0)
+        return daemon_focus_error("cannot connect to the session bus");
+
+    cJSON *root = NULL;
+    if (strcmp(verb, "list") == 0) {
+        root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "player-names");
+        cJSON_AddBoolToObject(root, "reply", true);
+        cJSON *arr = cJSON_AddArrayToObject(root, "players");
+        for (int i = 0; i < n_copies; i++)
+            cJSON_AddItemToArray(arr, cJSON_CreateString(copies[i].shortname));
+    } else if (strcmp(verb, "status") == 0) {
+        root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "player-list");
+        cJSON_AddBoolToObject(root, "reply", true);
+        cJSON *arr = cJSON_AddArrayToObject(root, "players");
+        for (int i = 0; i < n_copies; i++) {
+            if (!mpris_selection_matches(&sel, copies[i].busname))
+                continue;
+            mpris_fetch_player_state(bus, &copies[i]);
+            cJSON *item = cJSON_CreateObject();
+            mpris_player_add_json(item, &copies[i]);
+            cJSON_AddBoolToObject(item, "focused",
+                                  strcasecmp(copies[i].shortname, focused_shortname) == 0);
+            cJSON_AddItemToArray(arr, item);
+        }
+    } else {
+        char targets[MPRIS_MAX_PLAYERS][128];
+        int n = mpris_resolve_targets(copies, n_copies, &sel, focused_shortname, targets,
+                                      MPRIS_MAX_PLAYERS);
+        const char *arg = nvarg > 0 ? vargs[0] : NULL;
+
+        if (strcmp(verb, "position") == 0) {
+            if (n == 0) {
+                root = stopped_player_reply();
+            } else {
+                sd_bus_message *preply = NULL;
+                sd_bus_error err = SD_BUS_ERROR_NULL;
+                int64_t pos_us = 0;
+                int r = sd_bus_call_method(bus, targets[0], MPRIS_PATH, MPRIS_PROPS_IF, "Get", &err,
+                                           &preply, "ss", MPRIS_PLAYER_IF, "Position");
+                sd_bus_error_free(&err);
+                if (r >= 0) {
+                    sd_bus_message_read(preply, "v", "x", &pos_us);
+                    sd_bus_message_unref(preply);
+                }
+                char pname[64];
+                mpris_short_name(targets[0], pname, sizeof(pname));
+                root = cJSON_CreateObject();
+                cJSON_AddStringToObject(root, "type", "position");
+                cJSON_AddBoolToObject(root, "reply", true);
+                cJSON_AddStringToObject(root, "name", pname);
+                cJSON_AddNumberToObject(root, "position", (double)pos_us / 1000000.0);
+            }
+        } else if (strcmp(verb, "metadata") == 0) {
+            cJSON *arr = n > 1 ? cJSON_CreateArray() : NULL;
+            for (int t = 0; t < n; t++) {
+                cJSON *meta = mpris_fetch_metadata_json(bus, targets[t]);
+                if (!meta)
+                    meta = cJSON_CreateObject();
+                if (nvarg > 0) {
+                    cJSON *filtered = cJSON_CreateObject();
+                    for (int i = 0; i < nvarg; i++) {
+                        cJSON *item = mpris_metadata_item(meta, vargs[i]);
+                        if (item)
+                            cJSON_AddItemToObject(filtered, vargs[i], cJSON_Duplicate(item, true));
+                    }
+                    cJSON_Delete(meta);
+                    meta = filtered;
+                }
+                char pname[64];
+                mpris_short_name(targets[t], pname, sizeof(pname));
+                cJSON *r = cJSON_CreateObject();
+                cJSON_AddStringToObject(r, "type", "metadata");
+                cJSON_AddBoolToObject(r, "reply", true);
+                cJSON_AddStringToObject(r, "name", pname);
+                cJSON_AddItemToObject(r, "metadata", meta);
+                if (arr)
+                    cJSON_AddItemToArray(arr, r);
+                else
+                    root = r;
+            }
+            if (arr)
+                root = arr;
+            if (!root) {
+                root = stopped_player_reply();
+            }
+        } else {
+            MprisCmd cmd;
+            bool known = true;
+            if (strcmp(verb, "play-pause") == 0)
+                cmd = MPRIS_CMD_PLAY_PAUSE;
+            else if (strcmp(verb, "play") == 0)
+                cmd = MPRIS_CMD_PLAY;
+            else if (strcmp(verb, "pause") == 0)
+                cmd = MPRIS_CMD_PAUSE;
+            else if (strcmp(verb, "stop") == 0)
+                cmd = MPRIS_CMD_STOP;
+            else if (strcmp(verb, "next") == 0)
+                cmd = MPRIS_CMD_TRACK_NEXT;
+            else if (strcmp(verb, "prev") == 0)
+                cmd = MPRIS_CMD_TRACK_PREV;
+            else if (strcmp(verb, "seek") == 0)
+                cmd = MPRIS_CMD_SEEK;
+            else if (strcmp(verb, "seek-abs") == 0)
+                cmd = MPRIS_CMD_SEEK_ABS;
+            else if (strcmp(verb, "vol-up") == 0)
+                cmd = MPRIS_CMD_VOL_UP;
+            else if (strcmp(verb, "vol-down") == 0)
+                cmd = MPRIS_CMD_VOL_DOWN;
+            else if (strcmp(verb, "volume") == 0)
+                cmd = MPRIS_CMD_VOLUME;
+            else if (strcmp(verb, "loop") == 0)
+                cmd = MPRIS_CMD_LOOP;
+            else if (strcmp(verb, "shuffle") == 0)
+                cmd = MPRIS_CMD_SHUFFLE;
+            else if (strcmp(verb, "open") == 0)
+                cmd = MPRIS_CMD_OPEN;
+            else
+                known = false;
+
+            if (!known) {
+                sd_bus_unref(bus);
+                return daemon_focus_error("unknown player command");
+            }
+            if (n == 0) {
+                root = stopped_player_reply();
+            } else {
+                cJSON *arr = n > 1 ? cJSON_CreateArray() : NULL;
+                for (int t = 0; t < n; t++) {
+                    cJSON *r = mpris_apply_action(bus, targets[t], cmd, arg);
+                    if (r)
+                        cJSON_AddBoolToObject(r, "reply", true);
+                    if (arr)
+                        cJSON_AddItemToArray(arr, r);
+                    else
+                        root = r;
+                }
+                if (arr)
+                    root = arr;
+            }
+        }
+    }
+
+    sd_bus_unref(bus);
+    if (!root)
+        return daemon_focus_error("player command failed");
+    char *out = json_line(root);
+    cJSON_Delete(root);
+    return out;
 }
 
 static cJSON *build_snapshot(const char *changed) {
@@ -1923,9 +2201,31 @@ static bool has_snapshot_client(SockClient *clients, int n_clients) {
     return false;
 }
 
+/* Recovery for a lost echo: on the tick, send the next step toward
+ * desired, or drop the in-flight mark if desired was already sent. */
+static void daemon_resend_pending_volumes(void) {
+    if (!g_pw)
+        return;
+
+    pw_thread_loop_lock(g_pw->loop);
+    for (int i = 0; i < g_pw->n_sinks; i++) {
+        DaemonSink *sk = &g_pw->sinks[i];
+        if (sk->base.id == 0 || !sk->base.has_sent)
+            continue;
+        if (sk->base.has_desired && fabsf(sk->base.desired_level - sk->base.sent_level) >= 0.01f) {
+            daemon_sink_send_volume(sk, daemon_step_toward(sk->base.level, sk->base.desired_level));
+        } else {
+            sk->base.has_sent = false;
+        }
+    }
+    pw_thread_loop_unlock(g_pw->loop);
+}
+
 /* Push a fresh Position for the focused player once a second so consumers
  * can draw a progress bar without polling. */
 static void refresh_position(SockClient *clients, int n_clients) {
+    daemon_resend_pending_volumes();
+
     char busname[128] = {0};
     char status[32] = {0};
     sd_bus *bus = NULL;
@@ -2378,6 +2678,13 @@ int daemon_run(void) {
                             strncmp(drain, "app-mute", 8) == 0 ||
                             strncmp(drain, "app-move", 8) == 0) {
                             char *line = daemon_apply_request(&pw, drain);
+                            if (line) {
+                                sock_client_queue(&clients[ci], line);
+                                free(line);
+                            }
+                        }
+                        if (strncmp(drain, "player ", 7) == 0) {
+                            char *line = daemon_player_request(&pw, drain + 7);
                             if (line) {
                                 sock_client_queue(&clients[ci], line);
                                 free(line);

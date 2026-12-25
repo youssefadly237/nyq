@@ -59,9 +59,8 @@ nyq sink vol-set LEVEL      # set absolute level (0.0-1.0 or NN%)
 ### App commands
 
 `NAME` matches an app's stream by its app/player name (e.g. `spotify`, `brave`,
-`mpv`) and defaults to the focused app, resolved by the daemon. Sink and app
-commands are applied by the daemon when it is running and fall back to direct
-PipeWire one-shots otherwise; unnamed app/player verbs require the daemon.
+`mpv`) and defaults to the focused app, resolved by the daemon. Sink, app and
+player commands are applied by the daemon, so it must be running for them.
 
 ```bash
 nyq app volume                         # print the focused stream's volume/mute

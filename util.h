@@ -59,23 +59,6 @@ int parse_name_json(const char *json, char *buf, int len);
  * NULL on failure. The caller keeps ownership of root. */
 char *json_line(cJSON *root);
 
-/* Emit a JSON object to fd as one line; frees nothing, caller owns root. */
-void emit_json(int fd, cJSON *root);
-
-/* Emit sink event JSON to fd */
-void emit_sink(int fd, float level, bool muted);
-
-/* Emit sink list JSON (type: sink-list, array of {name, level, muted, icon, default}) */
-void emit_sink_list(int fd, cJSON *sinks);
-
-/* Emit player event JSON to fd */
-void emit_player(int fd, const char *name, const char *title, const char *artist,
-                 const char *status, double volume);
-
-/* Emit player list JSON (type: player-list, array of {name, title, artist, status, volume,
- * focused}) */
-void emit_player_list(int fd, cJSON *players);
-
 /* Bounded string copy: copies src into dst (dst_size bytes), always null-terminates.
  * Returns dst. No-op if dst_size is 0. */
 static inline char *s_copy(char *dst, size_t dst_size, const char *src) {

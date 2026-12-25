@@ -7,6 +7,7 @@
 
 #include "pw.h"
 #include "util.h"
+#include "format.h"
 #include "mpris.h"
 #include "daemon.h"
 #include "sock.h"
@@ -55,12 +56,16 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
-/* Returns 0 on success (reply printed), 1 on daemon error reply,
- * -1 when the daemon is unreachable (caller falls back). */
+/* Returns the command exit code, or -1 when the daemon is unreachable. */
 static int try_daemon(const char *request) {
     char reply[8192];
-    if (sock_daemon_request(request, reply, sizeof(reply)) < 0)
+    int sr = sock_daemon_request(request, reply, sizeof(reply));
+    if (sr == -1)
         return -1;
+    if (sr < 0) {
+        fprintf(stderr, "nyq: daemon request failed\n");
+        return 1;
+    }
     if (strstr(reply, "\"error\"")) {
         fprintf(stderr, "%s\n", reply);
         return 1;
@@ -156,33 +161,9 @@ static int cmd_sink(int argc, char *argv[]) {
             return r;
     }
 
-    if (strcmp(verb, "status") == 0)
-        return pw_oneshot_status();
-    if (strcmp(verb, "vol-up") == 0)
-        return pw_oneshot_vol_up();
-    if (strcmp(verb, "vol-down") == 0)
-        return pw_oneshot_vol_down();
-    if (strcmp(verb, "mute") == 0)
-        return pw_oneshot_mute();
-    if (strcmp(verb, "next") == 0)
-        return pw_oneshot_sink_next();
-    if (strcmp(verb, "prev") == 0)
-        return pw_oneshot_sink_prev();
-    if (strcmp(verb, "set-default") == 0)
-        return pw_oneshot_sink_set_default(argv[3]);
-    if (strcmp(verb, "vol-set") == 0) {
-        float level = volume_parse_level(argv[3]);
-        if (level < 0) {
-            fprintf(stderr, "nyq: invalid level '%s'\n", argv[3]);
-            return 1;
-        }
-        return pw_oneshot_vol_set(level);
-    }
-
-    fprintf(stderr, "nyq: unknown sink command: %s\n", verb);
+    fprintf(stderr, "nyq: daemon not running\n");
     return 1;
 }
-
 /* True when s parses fully as a number ("0.5", "+0.05", "-0.05"). */
 static bool is_number(const char *s) {
     char *end = NULL;
@@ -230,6 +211,7 @@ static int cmd_app(int argc, char *argv[]) {
         const char *pos[2] = {NULL, NULL};
         int npos = 0;
         const char *args[2] = {a1, a2};
+
         for (int i = 0; i < 2; i++) {
             if (!args[i])
                 continue;
@@ -248,15 +230,8 @@ static int cmd_app(int argc, char *argv[]) {
                 fprintf(stderr, "nyq: app move needs a sink\n");
                 return 1;
             }
-            value = pos[0];
-            name = pos[1];
-            if (name && !value) {
-                name = NULL;
-            }
-            if (npos == 2) {
-                name = pos[0];
-                value = pos[1];
-            }
+            name = pos[0];
+            value = pos[1];
         } else {
             name = pos[0];
         }
@@ -283,112 +258,109 @@ static int cmd_app(int argc, char *argv[]) {
         int r = try_daemon(request);
         if (r >= 0)
             return r;
-        if (!name) {
-            fprintf(stderr, "nyq: daemon not running (needed for the focused app)\n");
-            return 1;
-        }
+        fprintf(stderr, "nyq: daemon not running%s\n", name ? "" : " (needed for the focused app)");
+        return 1;
     }
+}
 
-    if (strcmp(verb, "volume") == 0) {
-        bool has_value = value != NULL;
-        bool relative = has_value && (value[0] == '+' || value[0] == '-');
-        return pw_app_volume(name, has_value, relative, has_value ? strtod(value, NULL) : 0);
+static void print_formatted(const char *format, cJSON *ctx) {
+    char *line = format_render(format, ctx);
+    if (line) {
+        puts(line);
+        free(line);
     }
-    if (strcmp(verb, "move") == 0) {
-        if (strcmp(value, "--next") == 0)
-            return pw_app_move(name, +1, NULL);
-        if (strcmp(value, "--prev") == 0)
-            return pw_app_move(name, -1, NULL);
-        if (strcmp(value, "--default") == 0)
-            return pw_app_move(name, 2, NULL);
-        return pw_app_move(name, 0, value);
-    }
-
-    int mode = -1;
-    if (value) {
-        if (strcmp(value, "on") == 0 || strcmp(value, "1") == 0)
-            mode = 1;
-        else if (strcmp(value, "off") == 0 || strcmp(value, "0") == 0)
-            mode = 0;
-    }
-    return pw_app_mute(name, mode);
 }
 
 static int cmd_player(int argc, char *argv[]) {
-    MprisSelection sel = {0};
     const char *format = NULL;
-    char *rest[32];
-    int nrest = 0;
+    char request[1024];
+    size_t off = snprintf(request, sizeof(request), "player");
+    bool any = false;
 
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "--all-players") == 0) {
-            sel.all = true;
-        } else if (strncmp(a, "--player=", 9) == 0) {
-            sel.player = a + 9;
-        } else if (strcmp(a, "--player") == 0 && i + 1 < argc) {
-            sel.player = argv[++i];
-        } else if (strncmp(a, "--ignore-player=", 16) == 0) {
-            sel.ignore = a + 16;
-        } else if (strcmp(a, "--ignore-player") == 0 && i + 1 < argc) {
-            sel.ignore = argv[++i];
-        } else if (strncmp(a, "--format=", 9) == 0) {
+        if (strncmp(a, "--format=", 9) == 0) {
             format = a + 9;
-        } else if (strcmp(a, "--format") == 0 && i + 1 < argc) {
-            format = argv[++i];
-        } else if (nrest < (int)(sizeof(rest) / sizeof(rest[0]))) {
-            rest[nrest++] = argv[i];
+            continue;
         }
+        if (strcmp(a, "--format") == 0) {
+            if (i + 1 < argc)
+                format = argv[++i];
+            continue;
+        }
+        any = true;
+        int w = snprintf(request + off, sizeof(request) - off, " %s", a);
+        if (w < 0 || (size_t)w >= sizeof(request) - off) {
+            fprintf(stderr, "nyq: player command too long\n");
+            return 1;
+        }
+        off += (size_t)w;
     }
-
-    if (nrest == 0) {
+    if (!any) {
         usage();
         return 1;
     }
+    snprintf(request + off, sizeof(request) - off, "\n");
 
-    mpris_set_format(format);
-
-    const char *verb = rest[0];
-    const char *a1 = nrest >= 2 ? rest[1] : NULL;
-
-    if (strcmp(verb, "list") == 0)
-        return mpris_list_players();
-    if (strcmp(verb, "status") == 0)
-        return mpris_oneshot_status(&sel);
-    if (strcmp(verb, "play") == 0)
-        return mpris_oneshot_play(&sel);
-    if (strcmp(verb, "pause") == 0)
-        return mpris_oneshot_pause(&sel);
-    if (strcmp(verb, "play-pause") == 0)
-        return mpris_oneshot_play_pause(&sel);
-    if (strcmp(verb, "stop") == 0)
-        return mpris_oneshot_stop(&sel);
-    if (strcmp(verb, "next") == 0)
-        return mpris_oneshot_track_next(&sel);
-    if (strcmp(verb, "prev") == 0)
-        return mpris_oneshot_track_prev(&sel);
-    if (strcmp(verb, "position") == 0)
-        return mpris_oneshot_position(&sel);
-    if (strcmp(verb, "seek") == 0)
-        return mpris_oneshot_seek(&sel, a1);
-    if (strcmp(verb, "seek-abs") == 0)
-        return mpris_oneshot_seek_abs(&sel, a1);
-    if (strcmp(verb, "volume") == 0)
-        return mpris_oneshot_volume(&sel, a1);
-    if (strcmp(verb, "vol-up") == 0)
-        return mpris_oneshot_vol_up(&sel);
-    if (strcmp(verb, "vol-down") == 0)
-        return mpris_oneshot_vol_down(&sel);
-    if (strcmp(verb, "loop") == 0)
-        return mpris_oneshot_loop(&sel, a1);
-    if (strcmp(verb, "shuffle") == 0)
-        return mpris_oneshot_shuffle(&sel, a1);
-    if (strcmp(verb, "open") == 0)
-        return mpris_oneshot_open(&sel, a1);
-    if (strcmp(verb, "metadata") == 0)
-        return mpris_oneshot_metadata(&sel, nrest - 1, rest + 1);
-    fprintf(stderr, "nyq: unknown player command: %s\n", verb);
-    return 1;
+    char reply[8192];
+    int sr = sock_daemon_request(request, reply, sizeof(reply));
+    if (sr == -1) {
+        fprintf(stderr, "nyq: daemon not running (needed for player commands)\n");
+        return 1;
+    }
+    if (sr < 0) {
+        fprintf(stderr, "nyq: daemon request failed\n");
+        return 1;
+    }
+    if (strstr(reply, "\"type\":\"error\"")) {
+        fprintf(stderr, "%s\n", reply);
+        return 1;
+    }
+    if (format) {
+        cJSON *root = cJSON_Parse(reply);
+        if (root) {
+            cJSON *players = cJSON_GetObjectItemCaseSensitive(root, "players");
+            cJSON *meta = cJSON_GetObjectItemCaseSensitive(root, "metadata");
+            if (cJSON_IsArray(root)) {
+                cJSON *it;
+                cJSON_ArrayForEach(it, root) print_formatted(format, it);
+            } else if (cJSON_IsArray(players)) {
+                cJSON *it;
+                cJSON_ArrayForEach(it, players) {
+                    if (cJSON_IsString(it)) {
+                        cJSON *ctx = cJSON_CreateObject();
+                        cJSON_AddStringToObject(ctx, "name", it->valuestring);
+                        print_formatted(format, ctx);
+                        cJSON_Delete(ctx);
+                    } else {
+                        print_formatted(format, it);
+                    }
+                }
+            } else if (meta && cJSON_IsObject(meta)) {
+                cJSON *ctx = cJSON_Duplicate(meta, true);
+                cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
+                if (name)
+                    cJSON_AddStringToObject(ctx, "name", name->valuestring);
+                cJSON *len = cJSON_GetObjectItemCaseSensitive(meta, "mpris:length");
+                if (cJSON_IsNumber(len))
+                    cJSON_AddNumberToObject(ctx, "length", len->valuedouble / 1000000.0);
+                cJSON *mi = NULL;
+                cJSON_ArrayForEach(mi, meta) {
+                    const char *colon = mi->string ? strchr(mi->string, ':') : NULL;
+                    if (colon && !cJSON_GetObjectItemCaseSensitive(ctx, colon + 1))
+                        cJSON_AddItemToObject(ctx, colon + 1, cJSON_Duplicate(mi, true));
+                }
+                print_formatted(format, ctx);
+                cJSON_Delete(ctx);
+            } else {
+                print_formatted(format, root);
+            }
+            cJSON_Delete(root);
+            return 0;
+        }
+    }
+    puts(reply);
+    return 0;
 }
 
 int main(int argc, char *argv[]) {
