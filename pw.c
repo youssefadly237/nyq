@@ -5,8 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <unistd.h>
 
 #include <pipewire/pipewire.h>
 #include <pipewire/device.h>
@@ -15,7 +13,6 @@
 #include <spa/param/route.h>
 #include <spa/pod/parser.h>
 #include <spa/pod/builder.h>
-#include <spa/utils/result.h>
 
 #include <cJSON.h>
 
