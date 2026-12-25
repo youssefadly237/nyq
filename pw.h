@@ -6,6 +6,15 @@
 
 struct spa_dict;
 struct spa_pod;
+struct pw_device;
+struct pw_node;
+
+/* Shared pod builders for node/device params. */
+void pw_set_route(struct pw_device *device, int route_index, int card_device, const float *vols,
+                  uint32_t n_ch, bool mute, bool set_vol, bool set_mute);
+void pw_set_node_volume(struct pw_node *node, uint32_t n_ch, float linear);
+void pw_set_node_mute(struct pw_node *node, bool mute);
+void pw_copy_lowercase_name(const char *src, char *buf, size_t len);
 
 /* One-shot sink operations. All block until complete then return.
  * Return 0 on success, -1 on error. */

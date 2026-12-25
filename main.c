@@ -467,19 +467,9 @@ static int cmd_player(int argc, char *argv[]) {
                     }
                 }
             } else if (meta && cJSON_IsObject(meta)) {
-                cJSON *ctx = cJSON_Duplicate(meta, true);
-                cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
-                if (name)
-                    cJSON_AddStringToObject(ctx, "name", name->valuestring);
-                cJSON *len = cJSON_GetObjectItemCaseSensitive(meta, "mpris:length");
-                if (cJSON_IsNumber(len))
-                    cJSON_AddNumberToObject(ctx, "length", len->valuedouble / 1000000.0);
-                cJSON *mi = NULL;
-                cJSON_ArrayForEach(mi, meta) {
-                    const char *colon = mi->string ? strchr(mi->string, ':') : NULL;
-                    if (colon && !cJSON_GetObjectItemCaseSensitive(ctx, colon + 1))
-                        cJSON_AddItemToObject(ctx, colon + 1, cJSON_Duplicate(mi, true));
-                }
+                const cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
+                cJSON *ctx =
+                    format_metadata_context(meta, cJSON_IsString(name) ? name->valuestring : NULL);
                 print_formatted(format, ctx);
                 cJSON_Delete(ctx);
             } else {

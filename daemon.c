@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <ctype.h>
 #include <math.h>
 #include <unistd.h>
 #include <errno.h>
@@ -422,11 +421,8 @@ static void pw_update_stream_metadata(PwDaemon *d, DaemonStream *stream,
     else
         src = stream->node_name;
 
-    size_t i = 0;
-    for (; src[i] && i + 1 < sizeof(stream->name); i++)
-        stream->name[i] = (char)tolower((unsigned char)src[i]);
-    stream->name[i] = '\0';
-    if (i == 0)
+    pw_copy_lowercase_name(src, stream->name, sizeof(stream->name));
+    if (stream->name[0] == '\0')
         snprintf(stream->name, sizeof(stream->name), "%s", "player");
 
     if (media_title && media_title[0]) {
@@ -1508,62 +1504,6 @@ static DaemonStream *daemon_resolve_stream(PwDaemon *d, const char *name) {
     return found;
 }
 
-static void daemon_set_node_volume(struct pw_node *node, uint32_t n_ch, float linear) {
-    uint8_t buf[1024];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod *param;
-
-    if (n_ch == 0) {
-        param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
-                                           SPA_PROP_volume, SPA_POD_Float(linear));
-    } else {
-        float *vols = calloc(n_ch, sizeof(float));
-        if (!vols)
-            return;
-        for (uint32_t i = 0; i < n_ch; i++)
-            vols[i] = linear;
-        param = spa_pod_builder_add_object(
-            &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
-            SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
-        free(vols);
-    }
-    pw_node_set_param(node, SPA_PARAM_Props, 0, param);
-}
-
-static void daemon_set_node_mute(struct pw_node *node, bool mute) {
-    uint8_t buf[256];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod *param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
-                                                       SPA_PROP_mute, SPA_POD_Bool(mute));
-    pw_node_set_param(node, SPA_PARAM_Props, 0, param);
-}
-
-static void daemon_set_sink_route(DaemonSink *sink, const float *vols, uint32_t n_ch, bool mute,
-                                  bool set_vol, bool set_mute) {
-    char buf[1024];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod_frame f[2];
-
-    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_ParamRoute, SPA_PARAM_Route);
-    spa_pod_builder_add(&b, SPA_PARAM_ROUTE_index, SPA_POD_Int(sink->route_index),
-                        SPA_PARAM_ROUTE_device, SPA_POD_Int(sink->card_device), 0);
-
-    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_props, 0);
-    spa_pod_builder_push_object(&b, &f[1], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-    if (set_vol && vols && n_ch > 0)
-        spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
-                            SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols), 0);
-    if (set_mute)
-        spa_pod_builder_add(&b, SPA_PROP_mute, SPA_POD_Bool(mute), 0);
-    spa_pod_builder_pop(&b, &f[1]);
-
-    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_save, 0);
-    spa_pod_builder_bool(&b, true);
-
-    struct spa_pod *param = spa_pod_builder_pop(&b, &f[0]);
-    pw_device_set_param(sink->device, SPA_PARAM_Route, 0, param);
-}
-
 /* Send one sink volume change and mark it in flight;
  * the echo in on_node_param_daemon releases the next one. */
 static void daemon_sink_send_volume(DaemonSink *sink, float level) {
@@ -1581,10 +1521,11 @@ static void daemon_sink_send_volume(DaemonSink *sink, float level) {
             return;
         for (uint32_t i = 0; i < n_ch; i++)
             vols[i] = linear;
-        daemon_set_sink_route(sink, vols, n_ch, false, true, false);
+        pw_set_route(sink->device, sink->route_index, sink->card_device, vols, n_ch, false, true,
+                     false);
         free(vols);
     } else if (sink->base.node) {
-        daemon_set_node_volume(sink->base.node, n_ch, linear);
+        pw_set_node_volume(sink->base.node, n_ch, linear);
     } else {
         return;
     }
@@ -1706,9 +1647,10 @@ static char *daemon_apply_sink(PwDaemon *d, char *save) {
         } else if (strcmp(sub, "mute") == 0) {
             bool new_mute = !sk->base.muted;
             if (sk->device && sk->card_device >= 0 && sk->route_index >= 0)
-                daemon_set_sink_route(sk, NULL, 0, new_mute, false, true);
+                pw_set_route(sk->device, sk->route_index, sk->card_device, NULL, 0, new_mute, false,
+                             true);
             else if (sk->base.node)
-                daemon_set_node_mute(sk->base.node, new_mute);
+                pw_set_node_mute(sk->base.node, new_mute);
             DaemonSink tmp = *sk;
             tmp.base.muted = new_mute;
             cJSON *root = sink_to_json(&tmp, true);
@@ -1775,8 +1717,8 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
             if (target < 0.0)
                 target = 0.0;
             if (st->base.node)
-                daemon_set_node_volume(st->base.node, st->base.n_channels,
-                                       perceptual_to_linear((float)target));
+                pw_set_node_volume(st->base.node, st->base.n_channels,
+                                   perceptual_to_linear((float)target));
             st->base.desired_level = (float)target;
             st->base.has_desired = true;
         }
@@ -1795,7 +1737,7 @@ static char *daemon_apply_app(PwDaemon *d, const char *op, char *save) {
         else if (arg && (strcmp(arg, "off") == 0 || strcmp(arg, "0") == 0))
             new_mute = false;
         if (st->base.node)
-            daemon_set_node_mute(st->base.node, new_mute);
+            pw_set_node_mute(st->base.node, new_mute);
         cJSON_AddStringToObject(root, "type", "app");
         cJSON_AddStringToObject(root, "name", st->name);
         cJSON_AddNumberToObject(root, "level", (double)st->base.level);
@@ -1879,13 +1821,19 @@ static char *daemon_apply_request(PwDaemon *d, char *line) {
     return NULL;
 }
 
-static cJSON *stopped_player_reply(void) {
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "player");
-    cJSON_AddStringToObject(root, "name", "player");
-    cJSON_AddStringToObject(root, "status", "Stopped");
-    cJSON_AddBoolToObject(root, "reply", true);
-    return root;
+/* The effective focused player: the cycled stream's player wins over
+ * the bus-focused player. Returns an index into players, or -1. */
+static int effective_focused_index(const MprisPlayer *players, int n, const char *bus_focused,
+                                   const char *stream_name) {
+    if (stream_name && stream_name[0])
+        for (int i = 0; i < n; i++)
+            if (strcasecmp(players[i].shortname, stream_name) == 0)
+                return i;
+    if (bus_focused && bus_focused[0])
+        for (int i = 0; i < n; i++)
+            if (strcasecmp(players[i].shortname, bus_focused) == 0)
+                return i;
+    return -1;
 }
 
 static char *daemon_player_request(PwDaemon *d, char *line) {
@@ -1936,14 +1884,9 @@ static char *daemon_player_request(PwDaemon *d, char *line) {
     pw_thread_loop_unlock(d->loop);
 
     char focused_shortname[64] = {0};
-    s_copy(focused_shortname, sizeof(focused_shortname), bus_focused);
-    if (stream_name[0]) {
-        for (int i = 0; i < n_copies; i++)
-            if (strcasecmp(copies[i].shortname, stream_name) == 0) {
-                s_copy(focused_shortname, sizeof(focused_shortname), copies[i].shortname);
-                break;
-            }
-    }
+    int eff_idx = effective_focused_index(copies, n_copies, bus_focused, stream_name);
+    s_copy(focused_shortname, sizeof(focused_shortname),
+           eff_idx >= 0 ? copies[eff_idx].shortname : bus_focused);
 
     /* own connection: blocking calls must not disturb the daemon bus */
     sd_bus *bus = NULL;
@@ -1981,7 +1924,7 @@ static char *daemon_player_request(PwDaemon *d, char *line) {
 
         if (strcmp(verb, "position") == 0) {
             if (n == 0) {
-                root = stopped_player_reply();
+                root = mpris_player_stopped("player", true);
             } else {
                 sd_bus_message *preply = NULL;
                 sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -2032,7 +1975,7 @@ static char *daemon_player_request(PwDaemon *d, char *line) {
             if (arr)
                 root = arr;
             if (!root) {
-                root = stopped_player_reply();
+                root = mpris_player_stopped("player", true);
             }
         } else {
             MprisCmd cmd;
@@ -2073,7 +2016,7 @@ static char *daemon_player_request(PwDaemon *d, char *line) {
                 return daemon_focus_error("unknown player command");
             }
             if (n == 0) {
-                root = stopped_player_reply();
+                root = mpris_player_stopped("player", true);
             } else {
                 cJSON *arr = n > 1 ? cJSON_CreateArray() : NULL;
                 for (int t = 0; t < n; t++) {
@@ -2163,17 +2106,10 @@ static cJSON *build_snapshot(const char *changed) {
     cJSON *focused_json = cJSON_AddObjectToObject(root, "player");
     if (g_bus) {
         /* the cycled stream wins: its player is the focused player */
-        const char *eff_name = g_bus->focused_player;
-        MprisPlayer *eff = bus_find_by_name(g_bus, eff_name);
-        if (focused_stream_name[0]) {
-            for (int i = 0; i < g_bus->n_players; i++) {
-                if (strcasecmp(g_bus->players[i].shortname, focused_stream_name) == 0) {
-                    eff = &g_bus->players[i];
-                    eff_name = eff->shortname;
-                    break;
-                }
-            }
-        }
+        int eff_idx = effective_focused_index(g_bus->players, g_bus->n_players,
+                                              g_bus->focused_player, focused_stream_name);
+        MprisPlayer *eff = eff_idx >= 0 ? &g_bus->players[eff_idx] : NULL;
+        const char *eff_name = eff ? eff->shortname : g_bus->focused_player;
 
         for (int i = 0; i < g_bus->n_players; i++) {
             MprisPlayer *p = &g_bus->players[i];

@@ -19,6 +19,70 @@
 
 #include <cJSON.h>
 
+void pw_copy_lowercase_name(const char *src, char *buf, size_t len) {
+    size_t i = 0;
+    for (; src && src[i] && i + 1 < len; i++)
+        buf[i] = (char)tolower((unsigned char)src[i]);
+    if (len > 0)
+        buf[i] = '\0';
+}
+
+void pw_set_node_volume(struct pw_node *node, uint32_t n_ch, float linear) {
+    uint8_t buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod *param;
+
+    if (n_ch == 0) {
+        param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                                           SPA_PROP_volume, SPA_POD_Float(linear));
+    } else {
+        float *vols = calloc(n_ch, sizeof(float));
+        if (!vols)
+            return;
+        for (uint32_t i = 0; i < n_ch; i++)
+            vols[i] = linear;
+        param = spa_pod_builder_add_object(
+            &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
+            SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
+        free(vols);
+    }
+    pw_node_set_param(node, SPA_PARAM_Props, 0, param);
+}
+
+void pw_set_node_mute(struct pw_node *node, bool mute) {
+    uint8_t buf[256];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod *param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+                                                       SPA_PROP_mute, SPA_POD_Bool(mute));
+    pw_node_set_param(node, SPA_PARAM_Props, 0, param);
+}
+
+void pw_set_route(struct pw_device *device, int route_index, int card_device, const float *vols,
+                  uint32_t n_ch, bool mute, bool set_vol, bool set_mute) {
+    char buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod_frame f[2];
+
+    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_ParamRoute, SPA_PARAM_Route);
+    spa_pod_builder_add(&b, SPA_PARAM_ROUTE_index, SPA_POD_Int(route_index), SPA_PARAM_ROUTE_device,
+                        SPA_POD_Int(card_device), 0);
+
+    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_props, 0);
+    spa_pod_builder_push_object(&b, &f[1], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    if (set_vol && vols && n_ch > 0)
+        spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
+                            SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols), 0);
+    if (set_mute)
+        spa_pod_builder_add(&b, SPA_PROP_mute, SPA_POD_Bool(mute), 0);
+    spa_pod_builder_pop(&b, &f[1]);
+
+    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_save, 0);
+    spa_pod_builder_bool(&b, true);
+
+    struct spa_pod *param = spa_pod_builder_pop(&b, &f[0]);
+    pw_device_set_param(device, SPA_PARAM_Route, 0, param);
+}
+
 /* Sink registry */
 
 #define MAX_SINKS 32
@@ -673,30 +737,7 @@ static void do_sink_set_default(PwState *s) {
 
 static void set_via_route(PwState *s, const float *vols, uint32_t n_ch, bool mute, bool set_vol,
                           bool set_mute) {
-    char buf[1024];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod_frame f[2];
-
-    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_ParamRoute, SPA_PARAM_Route);
-    spa_pod_builder_add(&b, SPA_PARAM_ROUTE_index, SPA_POD_Int(s->route_index),
-                        SPA_PARAM_ROUTE_device, SPA_POD_Int(s->card_device), 0);
-
-    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_props, 0);
-    spa_pod_builder_push_object(&b, &f[1], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-
-    if (set_vol && vols && n_ch > 0)
-        spa_pod_builder_add(&b, SPA_PROP_channelVolumes,
-                            SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols), 0);
-    if (set_mute)
-        spa_pod_builder_add(&b, SPA_PROP_mute, SPA_POD_Bool(mute), 0);
-
-    spa_pod_builder_pop(&b, &f[1]);
-
-    spa_pod_builder_prop(&b, SPA_PARAM_ROUTE_save, 0);
-    spa_pod_builder_bool(&b, true);
-
-    struct spa_pod *param = spa_pod_builder_pop(&b, &f[0]);
-    pw_device_set_param(s->device, SPA_PARAM_Route, 0, param);
+    pw_set_route(s->device, s->route_index, s->card_device, vols, n_ch, mute, set_vol, set_mute);
 }
 
 /* Iterate through sinks collecting volume/mute for status */
@@ -803,27 +844,21 @@ static void finish(PwState *s) {
 
         /* Channel count comes from the server. */
         uint32_t n_ch = s->n_channels;
-        float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
-        if (!vols) {
-            fprintf(stderr, "nyq: out of memory\n");
-            s->error = -1;
-            pw_main_loop_quit(s->loop);
-            return;
-        }
-        for (uint32_t i = 0; i < n_ch; i++)
-            vols[i] = new_linear;
-
         if (via_route) {
+            float *vols = calloc(n_ch > 0 ? n_ch : 1, sizeof(float));
+            if (!vols) {
+                fprintf(stderr, "nyq: out of memory\n");
+                s->error = -1;
+                pw_main_loop_quit(s->loop);
+                return;
+            }
+            for (uint32_t i = 0; i < n_ch; i++)
+                vols[i] = new_linear;
             set_via_route(s, vols, n_ch, false, true, false);
+            free(vols);
         } else {
-            uint8_t buf[1024];
-            struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-            struct spa_pod *param = spa_pod_builder_add_object(
-                &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
-                SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
-            pw_node_set_param(s->node, SPA_PARAM_Props, 0, param);
+            pw_set_node_volume(s->node, n_ch, new_linear);
         }
-        free(vols);
         s->level = new_level;
 
     } else if (s->cmd == PW_CMD_MUTE) {
@@ -831,11 +866,7 @@ static void finish(PwState *s) {
         if (via_route) {
             set_via_route(s, NULL, 0, new_mute, false, true);
         } else {
-            uint8_t buf[256];
-            struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-            struct spa_pod *param = spa_pod_builder_add_object(
-                &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_mute, SPA_POD_Bool(new_mute));
-            pw_node_set_param(s->node, SPA_PARAM_Props, 0, param);
+            pw_set_node_mute(s->node, new_mute);
         }
         s->muted = new_mute;
     }
@@ -864,10 +895,7 @@ static void app_name_normalize(const struct spa_dict *props, char *buf, size_t l
     if (!src)
         src = "";
 
-    size_t i = 0;
-    for (; src[i] && i + 1 < len; i++)
-        buf[i] = (char)tolower((unsigned char)src[i]);
-    buf[i] = '\0';
+    pw_copy_lowercase_name(src, buf, len);
 }
 
 /* Best-matching stream index for s->app_query, or -1. */
@@ -1012,46 +1040,20 @@ static void finish_app(PwState *s) {
         return;
     }
 
-    uint8_t buf[1024];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod *param;
-
     if (s->cmd == PW_CMD_APP_VOLUME) {
         double target = s->app_relative ? s->level + s->app_value : s->app_value;
         if (target > 1.0)
             target = 1.0;
         if (target < 0.0)
             target = 0.0;
-        float linear = perceptual_to_linear((float)target);
-
-        uint32_t n_ch = s->n_channels;
-        if (n_ch == 0) {
-            param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
-                                               SPA_PROP_volume, SPA_POD_Float(linear));
-        } else {
-            float *vols = calloc(n_ch, sizeof(float));
-            if (!vols) {
-                fprintf(stderr, "nyq: out of memory\n");
-                s->error = -1;
-                pw_main_loop_quit(s->loop);
-                return;
-            }
-            for (uint32_t i = 0; i < n_ch; i++)
-                vols[i] = linear;
-            param = spa_pod_builder_add_object(
-                &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props, SPA_PROP_channelVolumes,
-                SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n_ch, vols));
-            free(vols);
-        }
+        pw_set_node_volume(s->node, s->n_channels, perceptual_to_linear((float)target));
         s->level = (float)target;
     } else {
         bool new_mute = s->app_mute < 0 ? !s->muted : s->app_mute != 0;
-        param = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
-                                           SPA_PROP_mute, SPA_POD_Bool(new_mute));
+        pw_set_node_mute(s->node, new_mute);
         s->muted = new_mute;
     }
 
-    pw_node_set_param(s->node, SPA_PARAM_Props, 0, param);
     s->phase = PHASE_WAIT_CONFIRM;
     s->sync_seq = pw_core_sync(s->core, PW_ID_CORE, 0);
 }

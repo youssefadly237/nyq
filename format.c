@@ -1,6 +1,7 @@
 #include "format.h"
 
 #include <ctype.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,4 +200,20 @@ char *format_render(const char *fmt, cJSON *context) {
         }
     }
     return out.data;
+}
+
+cJSON *format_metadata_context(const cJSON *meta, const char *name) {
+    cJSON *ctx = meta ? cJSON_Duplicate(meta, true) : cJSON_CreateObject();
+    if (name)
+        cJSON_AddStringToObject(ctx, "name", name);
+    const cJSON *len = meta ? cJSON_GetObjectItemCaseSensitive(meta, "mpris:length") : NULL;
+    if (cJSON_IsNumber(len))
+        cJSON_AddNumberToObject(ctx, "length", len->valuedouble / 1000000.0);
+    const cJSON *mi = NULL;
+    cJSON_ArrayForEach(mi, meta) {
+        const char *colon = mi->string ? strchr(mi->string, ':') : NULL;
+        if (colon && !cJSON_GetObjectItemCaseSensitive(ctx, colon + 1))
+            cJSON_AddItemToObject(ctx, colon + 1, cJSON_Duplicate(mi, true));
+    }
+    return ctx;
 }

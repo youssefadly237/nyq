@@ -692,26 +692,29 @@ cJSON *mpris_apply_action(sd_bus *bus, const char *busname, MprisCmd cmd, const 
     {
         MprisPlayer player = {0};
         s_copy(player.busname, sizeof(player.busname), busname);
+        if (mpris_fetch_player_state(bus, &player) < 0)
+            return mpris_player_stopped(pname, false);
         cJSON *root = cJSON_CreateObject();
         cJSON_AddStringToObject(root, "type", "player");
-        if (mpris_fetch_player_state(bus, &player) < 0) {
-            cJSON_AddStringToObject(root, "name", pname);
-            cJSON_AddStringToObject(root, "status", "Stopped");
-        } else {
-            mpris_player_add_json(root, &player);
-        }
+        mpris_player_add_json(root, &player);
         return root;
     }
 }
 
 /* One-shot fallbacks, used when the daemon is not running. */
 
-static void emit_stopped(void) {
+cJSON *mpris_player_stopped(const char *name, bool reply) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "player");
-    cJSON_AddStringToObject(root, "name", "player");
+    cJSON_AddStringToObject(root, "name", name);
     cJSON_AddStringToObject(root, "status", "Stopped");
-    mpris_emit(root);
+    if (reply)
+        cJSON_AddBoolToObject(root, "reply", true);
+    return root;
+}
+
+static void emit_stopped(void) {
+    mpris_emit(mpris_player_stopped("player", false));
 }
 
 static int fallback_targets(sd_bus *bus, const MprisSelection *sel, char out[][128], int max) {
@@ -867,17 +870,7 @@ int mpris_oneshot_metadata(const MprisSelection *sel, int nargs, char *const *ar
         }
 
         if (g_format) {
-            cJSON *ctx = cJSON_Duplicate(meta, true);
-            cJSON_AddStringToObject(ctx, "name", pname);
-            cJSON *len = cJSON_GetObjectItemCaseSensitive(meta, "mpris:length");
-            if (cJSON_IsNumber(len))
-                cJSON_AddNumberToObject(ctx, "length", len->valuedouble / 1000000.0);
-            cJSON *mi = NULL;
-            cJSON_ArrayForEach(mi, meta) {
-                const char *colon = mi->string ? strchr(mi->string, ':') : NULL;
-                if (colon && !cJSON_GetObjectItemCaseSensitive(ctx, colon + 1))
-                    cJSON_AddItemToObject(ctx, colon + 1, cJSON_Duplicate(mi, true));
-            }
+            cJSON *ctx = format_metadata_context(meta, pname);
             char *line = format_render(g_format, ctx);
             if (line) {
                 printf("%s\n", line);

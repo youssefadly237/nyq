@@ -63,6 +63,10 @@ int mpris_list_players(void);
  * object the caller owns (type "player", "loop" or "shuffle"). */
 cJSON *mpris_apply_action(sd_bus *bus, const char *busname, MprisCmd cmd, const char *arg);
 
+/* {"type":"player","name":name,"status":"Stopped"}, with the daemon
+ * socket "reply":true tag when reply is set. Caller owns the result. */
+cJSON *mpris_player_stopped(const char *name, bool reply);
+
 /* Raw Metadata property as a JSON object, or NULL when unavailable. */
 cJSON *mpris_fetch_metadata_json(sd_bus *bus, const char *busname);
 
